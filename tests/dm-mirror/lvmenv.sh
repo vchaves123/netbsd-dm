@@ -1,7 +1,8 @@
 # Sourced by the LVM tests, which run on the real kernel: three file-backed
 # vnd disks and an LVM configuration that sees nothing else.
 # Needs root, the new dm module loaded and vnd0-vnd2 free.
-PATH=$PATH:/sbin:/usr/sbin
+# An lvm built from the patched sources, if present, goes first.
+PATH=/root/dm/bin:$PATH:/sbin:/usr/sbin
 W=${W:-/root/dm/lvm}
 export LVM_SYSTEM_DIR=$W/etc
 VG=dmtest

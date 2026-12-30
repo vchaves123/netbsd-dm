@@ -210,8 +210,14 @@ static int _write_log_header(struct cmd_context *cmd, struct logical_volume *lv)
 		return 0;
 	}
 
+#ifdef __NetBSD__
+	/* Only raw devices are known to the device cache. */
+	if (dm_snprintf(name, PATH_MAX, "%s%s/r%s", cmd->dev_dir,
+			 lv->vg->name, lv->name) < 0) {
+#else
 	if (dm_snprintf(name, PATH_MAX, "%s%s/%s", cmd->dev_dir,
 			 lv->vg->name, lv->name) < 0) {
+#endif
 		log_error("Name too long - log header not written (%s)", lv->name);
 		return 0;
 	}

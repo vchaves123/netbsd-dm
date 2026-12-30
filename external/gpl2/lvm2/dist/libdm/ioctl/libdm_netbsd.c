@@ -396,34 +396,13 @@ static int
 dm_dev_deps(libdm_task_t task, struct dm_ioctl *dmi)
 {
 	struct dm_target_deps *dmtd;
-	struct kinfo_drivers *kd;
 
 	libdm_cmd_t cmd;
 	libdm_iter_t iter;
 	dev_t dev_deps;
+	size_t j;
 
-	uint32_t major;
-	size_t val_len, i, j;
-
-	dev_deps = 0;
 	j = 0;
-	i = 0;
-
-	if (sysctlbyname("kern.drivers",NULL,&val_len,NULL,0) < 0) {
-		printf("sysctlbyname failed");
-		return 0;
-	}
-
-	if ((kd = malloc(val_len)) == NULL){
-		printf("malloc kd info error\n");
-		return 0;
-	}
-
-	if (sysctlbyname("kern.drivers", kd, &val_len, NULL, 0) < 0) {
-		printf("sysctlbyname failed kd");
-		return 0;
-	}
-
 	dmtd = (struct dm_target_deps *)((uint8_t *)dmi + dmi->data_start);
 
 	if ((cmd = libdm_task_get_cmd(task)) == NULL)
@@ -431,23 +410,16 @@ dm_dev_deps(libdm_task_t task, struct dm_ioctl *dmi)
 
 	iter = libdm_cmd_iter_create(cmd);
 
-	while((dev_deps = libdm_cmd_get_deps(iter)) != 0) {
-		for (i = 0, val_len /= sizeof(*kd); i < val_len; i++){
-			if (kd[i].d_bmajor == MAJOR(dev_deps)) {
-				major = kd[i].d_cmajor;
-				break;
-			}
-		}
-
-		dmtd->dev[j] = MKDEV(major, MINOR(dev_deps));
-
-		j++;
-	}
+	/*
+	 * The kernel reports block device numbers, which is what the callers
+	 * expect: device-mapper devices are recognized by their block major.
+	 */
+	while ((dev_deps = libdm_cmd_get_deps(iter)) != 0)
+		dmtd->dev[j++] = MKDEV(major(dev_deps), minor(dev_deps));
 
 	dmtd->count = j;
 
 	libdm_iter_destroy(iter);
-	free(kd);
 
 	return j;
 }
