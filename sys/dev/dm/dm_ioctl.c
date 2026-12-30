@@ -465,8 +465,8 @@ dm_dev_status_ioctl(prop_dictionary_t dm_dict)
 }
 
 /*
- * Set only flag to suggest that device is suspended. This call is
- * not supported in NetBSD.
+ * Hold new I/O, wait for the I/O in flight and flush the caches of the
+ * underlying devices.
  */
 int
 dm_dev_suspend_ioctl(prop_dictionary_t dm_dict)
@@ -474,6 +474,9 @@ dm_dev_suspend_ioctl(prop_dictionary_t dm_dict)
 	dm_dev_t *dmv;
 	const char *name, *uuid;
 	uint32_t flags, minor;
+	dm_table_entry_t *table_en;
+	dm_table_t *tbl;
+	int error;
 
 	name = NULL;
 	uuid = NULL;
@@ -488,6 +491,17 @@ dm_dev_suspend_ioctl(prop_dictionary_t dm_dict)
 		DM_REMOVE_FLAG(flags, DM_EXISTS_FLAG);
 		return ENOENT;
 	}
+	if ((error = dm_io_suspend(dmv)) != 0) {
+		dm_dev_unbusy(dmv);
+		return error;
+	}
+
+	tbl = dm_table_get_entry(&dmv->table_head, DM_TABLE_ACTIVE);
+	SLIST_FOREACH(table_en, tbl, next)
+		if (table_en->target->sync)
+			table_en->target->sync(table_en);
+	dm_table_release(&dmv->table_head, DM_TABLE_ACTIVE);
+
 	atomic_or_32(&dmv->flags, DM_SUSPEND_FLAG);
 
 	dm_dbg_print_flags(dmv->flags);
@@ -514,6 +528,7 @@ dm_dev_resume_ioctl(prop_dictionary_t dm_dict)
 	dm_dev_t *dmv;
 	const char *name, *uuid;
 	uint32_t flags, minor;
+	int error;
 
 	name = NULL;
 	uuid = NULL;
@@ -535,9 +550,17 @@ dm_dev_resume_ioctl(prop_dictionary_t dm_dict)
 		return ENOENT;
 	}
 
-	/* Make inactive table active, if it exists */
-	if (dmv->flags & DM_INACTIVE_PRESENT_FLAG)
+	/*
+	 * Make inactive table active, if it exists.  No I/O may be in
+	 * flight on the old table when that happens.
+	 */
+	if (dmv->flags & DM_INACTIVE_PRESENT_FLAG) {
+		if ((error = dm_io_suspend(dmv)) != 0) {
+			dm_dev_unbusy(dmv);
+			return error;
+		}
 		dm_table_switch_tables(&dmv->table_head);
+	}
 
 	atomic_and_32(&dmv->flags, ~(DM_SUSPEND_FLAG | DM_INACTIVE_PRESENT_FLAG));
 	atomic_or_32(&dmv->flags, DM_ACTIVE_PRESENT_FLAG);
@@ -546,14 +569,16 @@ dm_dev_resume_ioctl(prop_dictionary_t dm_dict)
 
 	dmgetproperties(dmv->diskp, &dmv->table_head);
 
+	/* Destroy the old table, which has no I/O left. */
+	dm_table_destroy(&dmv->table_head, DM_TABLE_INACTIVE);
+
+	dm_io_resume(dmv);
+
 	prop_dictionary_set_uint32(dm_dict, DM_IOCTL_OPEN, dmv->table_head.io_cnt);
 	prop_dictionary_set_uint32(dm_dict, DM_IOCTL_FLAGS, flags);
 	prop_dictionary_set_uint32(dm_dict, DM_IOCTL_MINOR, dmv->minor);
 
 	dm_dev_unbusy(dmv);
-
-	/* Destroy inactive table after resume. */
-	dm_table_destroy(&dmv->table_head, DM_TABLE_INACTIVE);
 
 	return 0;
 }
@@ -776,9 +801,10 @@ dm_table_load_ioctl(prop_dictionary_t dm_dict)
 		if (((target = dm_target_lookup(type)) == NULL) &&
 		    ((target = dm_target_autoload(type)) == NULL)) {
 			dm_table_release(&dmv->table_head, DM_TABLE_INACTIVE);
+			dm_table_destroy(&dmv->table_head, DM_TABLE_INACTIVE);
 			dm_dev_unbusy(dmv);
 			prop_object_iterator_release(iter);
-			return ENOENT;
+			return EINVAL;	/* unknown target */
 		}
 		table_en = kmem_alloc(sizeof(dm_table_entry_t), KM_SLEEP);
 		prop_dictionary_get_uint64(target_dict, DM_TABLE_START,
@@ -821,7 +847,8 @@ dm_table_load_ioctl(prop_dictionary_t dm_dict)
 
 			dm_dev_unbusy(dmv);
 			prop_object_iterator_release(iter);
-			return ret;
+			/* ENOENT is reserved for a missing dm device. */
+			return ret == ENOENT ? ENXIO : ret;
 		}
 		last_table = table_en;
 		if (str != NULL)

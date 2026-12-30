@@ -319,6 +319,9 @@ dm_dev_alloc(void)
 
 	dmv = kmem_zalloc(sizeof(dm_dev_t), KM_SLEEP);
 	dmv->diskp = kmem_zalloc(sizeof(struct disk), KM_SLEEP);
+	mutex_init(&dmv->io_mtx, MUTEX_DEFAULT, IPL_NONE);
+	cv_init(&dmv->io_cv, "dm_susp");
+	bufq_alloc(&dmv->deferred, "fcfs", 0);
 	return dmv;
 }
 
@@ -334,6 +337,9 @@ dm_dev_free(dm_dev_t *dmv)
 	mutex_destroy(&dmv->dev_mtx);
 	mutex_destroy(&dmv->diskp_mtx);
 	cv_destroy(&dmv->dev_cv);
+	bufq_free(dmv->deferred);
+	cv_destroy(&dmv->io_cv);
+	mutex_destroy(&dmv->io_mtx);
 
 	if (dmv->diskp != NULL)
 		kmem_free(dmv->diskp, sizeof(struct disk));

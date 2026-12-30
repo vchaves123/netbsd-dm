@@ -45,6 +45,7 @@
 #include <sys/vnode.h>
 #include <sys/device.h>
 #include <sys/disk.h>
+#include <sys/bufq.h>
 #include <sys/disklabel.h>
 
 #include <miscfs/specfs/specdev.h> /* for v_rdev */
@@ -147,6 +148,13 @@ typedef struct dm_dev {
 
 	//struct dm_dev_head upcalls;
 
+	/* I/O accounting, used to quiesce the device on suspend. */
+	kmutex_t io_mtx;
+	kcondvar_t io_cv;
+	struct bufq_state *deferred;	/* I/O held while suspended */
+	unsigned int inflight;		/* I/O not yet completed */
+	bool suspended;
+
 	struct disk *diskp;
 	kmutex_t diskp_mtx;
 
@@ -206,6 +214,11 @@ typedef struct dm_target {
 
 /* device-mapper */
 void dmgetproperties(struct disk *, dm_table_head_t *);
+
+/* I/O quiescing */
+int dm_io_suspend(dm_dev_t *);
+void dm_io_resume(dm_dev_t *);
+void dm_io_abort(dm_dev_t *);
 
 /* Generic function used to convert char to string */
 uint64_t atoi64(const char *);

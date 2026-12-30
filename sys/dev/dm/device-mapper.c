@@ -58,6 +58,10 @@ static dev_type_ioctl(dmioctl);
 static dev_type_strategy(dmstrategy);
 static dev_type_size(dmsize);
 
+static void dm_io_put(dm_dev_t *);
+static void dm_io_done(struct buf *);
+static void dm_io_submit(dm_dev_t *, struct buf *);
+
 /* attach and detach routines */
 #ifdef _MODULE
 static int dmdestroy(void);
@@ -280,6 +284,9 @@ dm_detach(device_t self, int flags)
 	if ((dmv = dm_dev_detach(self)) == NULL)
 		return ENOENT;
 
+	/* Fail the held I/O and wait for the rest to complete. */
+	dm_io_abort(dmv);
+
 	/* Destroy active table first.  */
 	dm_table_destroy(&dmv->table_head, DM_TABLE_ACTIVE);
 
@@ -401,7 +408,7 @@ dmclose(dev_t dev, int flags, int mode, struct lwp *l)
 static int
 dmioctl(dev_t dev, const u_long cmd, void *data, int flag, struct lwp *l)
 {
-	int r;
+	int r, error;
 	prop_dictionary_t dm_dict_in;
 
 	aprint_debug("dmioctl called\n");
@@ -424,15 +431,20 @@ dmioctl(dev_t dev, const u_long cmd, void *data, int flag, struct lwp *l)
 		    != 0)
 			return r;
 
-		if ((r = dm_check_version(dm_dict_in)) != 0)
+		if ((error = dm_check_version(dm_dict_in)) != 0)
 			goto cleanup_exit;
 
 		/* run ioctl routine */
-		if ((r = dm_cmd_to_fun(dm_dict_in)) != 0)
-			goto cleanup_exit;
+		error = dm_cmd_to_fun(dm_dict_in);
 
 cleanup_exit:
 		r = prop_dictionary_copyout_ioctl(pref, cmd, dm_dict_in);
+		/*
+		 * Report failures to the caller.  A missing device is not
+		 * one: libdevmapper learns about it from the flags.
+		 */
+		if (error != 0 && error != ENOENT)
+			r = error;
 		prop_object_release(dm_dict_in);
 	}
 
@@ -588,12 +600,50 @@ disk_ioctl_switch(dev_t dev, unsigned long cmd, void *data)
 }
 
 /*
+ * Request tracking.  Every request is accounted from submission to
+ * completion, so that a suspended device really has no I/O in flight.
+ * Requests arriving while the device is suspended are queued and issued
+ * again on resume, against whatever table is active by then.
+ */
+struct dm_io {
+	dm_dev_t *dmv;
+	struct buf *orig;
+};
+
+static void
+dm_io_put(dm_dev_t *dmv)
+{
+
+	mutex_enter(&dmv->io_mtx);
+	KASSERT(dmv->inflight > 0);
+	if (--dmv->inflight == 0)
+		cv_broadcast(&dmv->io_cv);
+	mutex_exit(&dmv->io_mtx);
+}
+
+static void
+dm_io_done(struct buf *bp)
+{
+	struct dm_io *io = bp->b_private;
+	dm_dev_t *dmv = io->dmv;
+	struct buf *orig = io->orig;
+
+	orig->b_error = bp->b_error;
+	orig->b_resid = bp->b_resid;
+	putiobuf(bp);
+	kmem_free(io, sizeof(*io));
+	biodone(orig);
+	dm_io_put(dmv);
+}
+
+/*
  * Do all IO operations on dm logical devices.
  */
 static void
-dmstrategy(struct buf *bp)
+dm_io_submit(dm_dev_t *dmv, struct buf *orig)
 {
-	dm_dev_t *dmv;
+	struct dm_io *io;
+	struct buf *bp;
 	dm_table_t *tbl;
 	dm_table_entry_t *table_en;
 	struct buf *nestbuf;
@@ -601,6 +651,36 @@ dmstrategy(struct buf *bp)
 	uint64_t buf_start, buf_len, issued_len;
 	uint64_t table_start, table_end;
 	uint64_t start, end;
+	int is_read;
+
+	if (bounds_check_with_mediasize(orig, DEV_BSIZE,
+	    dm_table_size(&dmv->table_head)) <= 0) {
+		orig->b_resid = orig->b_bcount;
+		biodone(orig);
+		dm_io_put(dmv);
+		return;
+	}
+
+	/*
+	 * Clone the request, so that dm learns about its completion without
+	 * touching the callback of the caller.
+	 */
+	io = kmem_alloc(sizeof(*io), KM_SLEEP);
+	io->dmv = dmv;
+	io->orig = orig;
+
+	bp = getiobuf(NULL, true);
+	bp->b_dev = orig->b_dev;
+	bp->b_flags = orig->b_flags &
+	    (B_READ | B_PHYS | B_RAW | B_MEDIA_FLAGS);
+	bp->b_cflags = BC_BUSY;
+	bp->b_data = orig->b_data;
+	bp->b_bcount = bp->b_bufsize = orig->b_bcount;
+	bp->b_blkno = orig->b_blkno;
+	bp->b_proc = orig->b_proc;
+	bp->b_iodone = dm_io_done;
+	bp->b_private = io;
+	BIO_COPYPRIO(bp, orig);
 
 	buf_start = bp->b_blkno * DEV_BSIZE;
 	buf_len = bp->b_bcount;
@@ -608,25 +688,12 @@ dmstrategy(struct buf *bp)
 	table_end = 0;
 	issued_len = 0;
 
-	if ((dmv = dm_dev_lookup(NULL, NULL, minor(bp->b_dev))) == NULL) {
-		bp->b_error = EIO;
-		bp->b_resid = bp->b_bcount;
-		biodone(bp);
-		return;
-	}
-
-	if (bounds_check_with_mediasize(bp, DEV_BSIZE,
-	    dm_table_size(&dmv->table_head)) <= 0) {
-		dm_dev_unbusy(dmv);
-		bp->b_resid = bp->b_bcount;
-		biodone(bp);
-		return;
-	}
-
 	/*
 	 * disk(9) is part of device structure and it can't be used without
 	 * mutual exclusion, use diskp_mtx until it will be fixed.
 	 */
+	is_read = orig->b_flags & B_READ;
+
 	mutex_enter(&dmv->diskp_mtx);
 	disk_busy(dmv->diskp);
 	mutex_exit(&dmv->diskp_mtx);
@@ -679,11 +746,94 @@ dmstrategy(struct buf *bp)
 		nestiobuf_done(bp, buf_len - issued_len, EINVAL);
 
 	mutex_enter(&dmv->diskp_mtx);
-	disk_unbusy(dmv->diskp, buf_len, bp ? (bp->b_flags & B_READ) : 0);
+	disk_unbusy(dmv->diskp, buf_len, is_read);
 	mutex_exit(&dmv->diskp_mtx);
 
 	dm_table_release(&dmv->table_head, DM_TABLE_ACTIVE);
+}
+
+static void
+dmstrategy(struct buf *bp)
+{
+	dm_dev_t *dmv;
+
+	if ((dmv = dm_dev_lookup(NULL, NULL, minor(bp->b_dev))) == NULL) {
+		bp->b_error = EIO;
+		bp->b_resid = bp->b_bcount;
+		biodone(bp);
+		return;
+	}
+
+	mutex_enter(&dmv->io_mtx);
+	if (dmv->suspended) {
+		bufq_put(dmv->deferred, bp);
+		mutex_exit(&dmv->io_mtx);
+	} else {
+		dmv->inflight++;
+		mutex_exit(&dmv->io_mtx);
+		dm_io_submit(dmv, bp);
+	}
 	dm_dev_unbusy(dmv);
+}
+
+/*
+ * Hold new I/O and wait for the I/O in flight to complete.
+ */
+int
+dm_io_suspend(dm_dev_t *dmv)
+{
+	int error = 0;
+
+	mutex_enter(&dmv->io_mtx);
+	dmv->suspended = true;
+	while (dmv->inflight > 0 && error == 0)
+		error = cv_wait_sig(&dmv->io_cv, &dmv->io_mtx);
+	mutex_exit(&dmv->io_mtx);
+
+	if (error)
+		dm_io_resume(dmv);
+
+	return error;
+}
+
+/*
+ * Issue the held I/O again and accept new requests.
+ */
+void
+dm_io_resume(dm_dev_t *dmv)
+{
+	struct buf *bp;
+
+	mutex_enter(&dmv->io_mtx);
+	while ((bp = bufq_get(dmv->deferred)) != NULL) {
+		dmv->inflight++;
+		mutex_exit(&dmv->io_mtx);
+		dm_io_submit(dmv, bp);
+		mutex_enter(&dmv->io_mtx);
+	}
+	dmv->suspended = false;
+	mutex_exit(&dmv->io_mtx);
+}
+
+/*
+ * The device is going away: fail the held I/O and wait for the rest.
+ */
+void
+dm_io_abort(dm_dev_t *dmv)
+{
+	struct buf *bp;
+
+	mutex_enter(&dmv->io_mtx);
+	while ((bp = bufq_get(dmv->deferred)) != NULL) {
+		mutex_exit(&dmv->io_mtx);
+		bp->b_error = ENXIO;
+		bp->b_resid = bp->b_bcount;
+		biodone(bp);
+		mutex_enter(&dmv->io_mtx);
+	}
+	while (dmv->inflight > 0)
+		cv_wait(&dmv->io_cv, &dmv->io_mtx);
+	mutex_exit(&dmv->io_mtx);
 }
 
 
