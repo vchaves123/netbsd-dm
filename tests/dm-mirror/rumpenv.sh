@@ -17,7 +17,11 @@ dm_start()
 		_keys="$_keys -d key=/d$_i,hostpath=$W/disk$_i,size=host"
 		_i=$((_i + 1))
 	done
-	rump_server -lrumpvfs -lrumpdev -lrumpdev_disk -l$DMLIB $_keys $RUMP_SERVER
+	# In the foreground (-s), so that a panic message ends up in the log.
+	rump_server -s -lrumpvfs -lrumpdev -lrumpdev_disk -l$DMLIB $_keys \
+	    $RUMP_SERVER >$W/server.log 2>&1 &
+	_i=0
+	while [ ! -S $W/sock ] && [ $_i -lt 50 ]; do sleep 0.2; _i=$((_i + 1)); done
 }
 
 dm_stop()

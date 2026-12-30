@@ -204,6 +204,9 @@ typedef struct dm_target {
 	char *(*table)(void *);
 	int (*sync)(dm_table_entry_t *);
 	int (*secsize)(dm_table_entry_t *, unsigned int *);
+	/* The table became active, or the device is being suspended. */
+	void (*resume)(dm_table_entry_t *);
+	void (*suspend)(dm_table_entry_t *);
 
 	uint32_t version[3];
 	uint32_t ref_cnt;
@@ -273,6 +276,17 @@ int dm_target_stripe_destroy(dm_table_entry_t *);
 //int dm_target_stripe_upcall(dm_table_entry_t *, struct buf *);
 int dm_target_stripe_secsize(dm_table_entry_t *, unsigned int *);
 
+/* dm_target_mirror.c */
+int dm_target_mirror_init(dm_table_entry_t *, int, char **);
+char *dm_target_mirror_info(void *);
+char *dm_target_mirror_table(void *);
+int dm_target_mirror_strategy(dm_table_entry_t *, struct buf *);
+int dm_target_mirror_sync(dm_table_entry_t *);
+int dm_target_mirror_destroy(dm_table_entry_t *);
+int dm_target_mirror_secsize(dm_table_entry_t *, unsigned int *);
+void dm_target_mirror_resume(dm_table_entry_t *);
+void dm_target_mirror_suspend(dm_table_entry_t *);
+
 /* dm_target_error.c */
 int dm_target_error_init(dm_table_entry_t*, int, char **);
 int dm_target_error_strategy(dm_table_entry_t *, struct buf *);
@@ -320,6 +334,8 @@ dm_table_t *dm_table_get_entry(dm_table_head_t *, uint8_t);
 int dm_table_get_target_count(dm_table_head_t *, uint8_t);
 void dm_table_release(dm_table_head_t *, uint8_t s);
 void dm_table_switch_tables(dm_table_head_t *);
+void dm_table_resume_targets(dm_table_head_t *);
+void dm_table_suspend_targets(dm_table_head_t *);
 void dm_table_head_init(dm_table_head_t *);
 void dm_table_head_destroy(dm_table_head_t *);
 int dm_table_add_deps(dm_table_entry_t *, dm_pdev_t *);

@@ -342,6 +342,22 @@ dm_target_init(void)
 	if (dm_target_insert(dmt))
 		printf("Failed to insert striped\n");
 
+	dmt = dm_target_alloc("mirror");
+	dmt->version[0] = 1;
+	dmt->version[1] = 0;
+	dmt->version[2] = 0;
+	dmt->init = &dm_target_mirror_init;
+	dmt->info = &dm_target_mirror_info;
+	dmt->table = &dm_target_mirror_table;
+	dmt->strategy = &dm_target_mirror_strategy;
+	dmt->sync = &dm_target_mirror_sync;
+	dmt->destroy = &dm_target_mirror_destroy;
+	dmt->secsize = &dm_target_mirror_secsize;
+	dmt->resume = &dm_target_mirror_resume;
+	dmt->suspend = &dm_target_mirror_suspend;
+	if (dm_target_insert(dmt))
+		printf("Failed to insert mirror\n");
+
 	dmt = dm_target_alloc("error");
 	dmt->version[0] = 1;
 	dmt->version[1] = 0;

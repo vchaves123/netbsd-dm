@@ -496,6 +496,8 @@ dm_dev_suspend_ioctl(prop_dictionary_t dm_dict)
 		return error;
 	}
 
+	dm_table_suspend_targets(&dmv->table_head);
+
 	tbl = dm_table_get_entry(&dmv->table_head, DM_TABLE_ACTIVE);
 	SLIST_FOREACH(table_en, tbl, next)
 		if (table_en->target->sync)
@@ -559,6 +561,7 @@ dm_dev_resume_ioctl(prop_dictionary_t dm_dict)
 			dm_dev_unbusy(dmv);
 			return error;
 		}
+		dm_table_suspend_targets(&dmv->table_head);
 		dm_table_switch_tables(&dmv->table_head);
 	}
 
@@ -572,6 +575,7 @@ dm_dev_resume_ioctl(prop_dictionary_t dm_dict)
 	/* Destroy the old table, which has no I/O left. */
 	dm_table_destroy(&dmv->table_head, DM_TABLE_INACTIVE);
 
+	dm_table_resume_targets(&dmv->table_head);
 	dm_io_resume(dmv);
 
 	prop_dictionary_set_uint32(dm_dict, DM_IOCTL_OPEN, dmv->table_head.io_cnt);

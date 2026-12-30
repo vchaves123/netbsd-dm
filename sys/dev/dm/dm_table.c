@@ -138,6 +138,36 @@ dm_table_switch_tables(dm_table_head_t *head)
 }
 
 /*
+ * Tell the targets of the active table that it is in use, or that the
+ * device is being suspended.
+ */
+void
+dm_table_resume_targets(dm_table_head_t *head)
+{
+	dm_table_entry_t *table_en;
+	dm_table_t *tbl;
+
+	tbl = dm_table_get_entry(head, DM_TABLE_ACTIVE);
+	SLIST_FOREACH(table_en, tbl, next)
+		if (table_en->target->resume)
+			table_en->target->resume(table_en);
+	dm_table_release(head, DM_TABLE_ACTIVE);
+}
+
+void
+dm_table_suspend_targets(dm_table_head_t *head)
+{
+	dm_table_entry_t *table_en;
+	dm_table_t *tbl;
+
+	tbl = dm_table_get_entry(head, DM_TABLE_ACTIVE);
+	SLIST_FOREACH(table_en, tbl, next)
+		if (table_en->target->suspend)
+			table_en->target->suspend(table_en);
+	dm_table_release(head, DM_TABLE_ACTIVE);
+}
+
+/*
  * Destroy all table data. This function can run when there are no
  * readers on table lists.
  *

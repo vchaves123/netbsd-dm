@@ -631,7 +631,7 @@ dm_io_done(struct buf *bp)
 	orig->b_error = bp->b_error;
 	orig->b_resid = bp->b_resid;
 	putiobuf(bp);
-	kmem_free(io, sizeof(*io));
+	kmem_intr_free(io, sizeof(*io));
 	biodone(orig);
 	dm_io_put(dmv);
 }
@@ -665,7 +665,7 @@ dm_io_submit(dm_dev_t *dmv, struct buf *orig)
 	 * Clone the request, so that dm learns about its completion without
 	 * touching the callback of the caller.
 	 */
-	io = kmem_alloc(sizeof(*io), KM_SLEEP);
+	io = kmem_intr_alloc(sizeof(*io), KM_SLEEP);
 	io->dmv = dmv;
 	io->orig = orig;
 
