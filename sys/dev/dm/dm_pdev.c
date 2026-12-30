@@ -47,6 +47,7 @@ static SLIST_HEAD(dm_pdevs, dm_pdev) dm_pdev_list;
 static kmutex_t dm_pdev_mutex;
 
 static dm_pdev_t *dm_pdev_alloc(const char *);
+static bool dm_pdev_parse_devno(const char *, dev_t *);
 static int dm_pdev_rem(dm_pdev_t *);
 static dm_pdev_t *dm_pdev_lookup_name(const char *);
 
@@ -87,6 +88,7 @@ dm_pdev_insert(const char *dev_name)
 {
 	struct pathbuf *dev_pb;
 	dm_pdev_t *dmp;
+	dev_t dev;
 	int error;
 
 	KASSERT(dev_name != NULL);
@@ -107,16 +109,24 @@ dm_pdev_insert(const char *dev_name)
 		return NULL;
 	}
 
-	dev_pb = pathbuf_create(dev_name);
-	if (dev_pb == NULL) {
-		aprint_debug("%s: pathbuf_create on device: %s failed!\n",
-		    __func__, dev_name);
-		mutex_exit(&dm_pdev_mutex);
-		kmem_free(dmp, sizeof(dm_pdev_t));
-		return NULL;
+	/*
+	 * libdevmapper names a device by path, or as "major:minor" when it
+	 * has no node to name it by, as for another dm device.
+	 */
+	if (dm_pdev_parse_devno(dev_name, &dev)) {
+		error = vn_bdev_open(dev, &dmp->pdev_vnode, curlwp);
+	} else {
+		dev_pb = pathbuf_create(dev_name);
+		if (dev_pb == NULL) {
+			aprint_debug("%s: pathbuf_create on device: %s "
+			    "failed!\n", __func__, dev_name);
+			mutex_exit(&dm_pdev_mutex);
+			kmem_free(dmp, sizeof(dm_pdev_t));
+			return NULL;
+		}
+		error = vn_bdev_openpath(dev_pb, &dmp->pdev_vnode, curlwp);
+		pathbuf_destroy(dev_pb);
 	}
-	error = vn_bdev_openpath(dev_pb, &dmp->pdev_vnode, curlwp);
-	pathbuf_destroy(dev_pb);
 	if (error) {
 		aprint_debug("%s: lookup on device: %s (error %d)\n",
 		    __func__, dev_name, error);
@@ -135,6 +145,27 @@ dm_pdev_insert(const char *dev_name)
 	mutex_exit(&dm_pdev_mutex);
 
 	return dmp;
+}
+
+static bool
+dm_pdev_parse_devno(const char *s, dev_t *devp)
+{
+	uint32_t n[2];
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		if (!isdigit((unsigned char)*s))
+			return false;
+		for (n[i] = 0; isdigit((unsigned char)*s); s++)
+			if ((n[i] = n[i] * 10 + (*s - '0')) > 0xfffff)
+				return false;
+		if (*s != (i == 0 ? ':' : '\0'))
+			return false;
+		s++;
+	}
+	*devp = makedev(n[0], n[1]);
+
+	return true;
 }
 
 /*

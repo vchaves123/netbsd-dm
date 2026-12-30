@@ -293,6 +293,9 @@ dm_table_disksize(dm_table_head_t *head, uint64_t *numsecp,
 			secsize = tsecsize;
 	}
 
+	if (secsize == 0 && length > 0)
+		secsize = DEV_BSIZE;
+
 	if (numsecp)
 		*numsecp = secsize > 0 ? dbtob(length) / secsize : 0;
 	if (secsizep)
