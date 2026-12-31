@@ -21,6 +21,10 @@ The first commit of each imported file is the unmodified original.
   migration under load ran on its two SCSI disks.
 - After an unclean shutdown only the regions marked in the log are copied.
   With `--mirrorlog core` the whole volume is copied on every activation.
+- A write error on the first disk is returned to the caller, as on a plain
+  volume, during the first copy (`pvmove` included) and always with
+  `--mirrorlog core`: that disk is the source of the next copy.  So a core log
+  mirror does not take writes once its first disk is dead; use the disk log.
 
 ## Parts
 

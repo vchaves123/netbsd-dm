@@ -111,6 +111,7 @@ struct mirror_write {
 	unsigned int pending;		/* legs not done yet */
 	unsigned int good;		/* bitmap of legs written */
 	bool ok;
+	bool source_error;		/* the first leg refused it */
 	TAILQ_ENTRY(mirror_write) entry;
 	struct mirror_part part[MIRROR_MAX_LEGS];
 };
@@ -315,6 +316,20 @@ mirror_source(struct mirror_config *mc)
 	return -1;
 }
 
+/*
+ * Must every write reach the first leg?  It is the source of the copy until
+ * the legs were made equal once and, with nothing recorded by a core log,
+ * again after every load of the table.  Dropping it on a write error would
+ * lose the regions not copied yet, and the writes acknowledged meanwhile when
+ * the table is loaded again or a move is aborted.
+ */
+static bool
+mirror_needs_first(const struct mirror_config *mc)
+{
+
+	return mc->log == NULL || !mc->initialized;
+}
+
 static bool
 mirror_range_insync(struct mirror_config *mc, uint64_t first, uint64_t last)
 {
@@ -461,7 +476,22 @@ mirror_write_finish(struct mirror_write *mw)
 	 * Where the legs are not equal yet only the source counts, elsewhere
 	 * any good copy will do.
 	 */
-	if (mirror_range_insync(mc, mw->first, mw->last))
+	if (mw->source_error) {
+		/*
+		 * The other legs may have it: copy the regions again.  Not
+		 * once all is copied with a core log: if the first leg is
+		 * dead, the regions could then not be read any more.
+		 */
+		mw->ok = false;
+		for (region = mw->first; region <= mw->last &&
+		    (mc->log != NULL || !mc->initialized); region++) {
+			if (!bit_get(mc->insync, region))
+				continue;
+			bit_clear(mc->insync, region);
+			mc->nsynced--;
+		}
+		mc->copy_next = MIN(mc->copy_next, mw->first);
+	} else if (mirror_range_insync(mc, mw->first, mw->last))
 		mw->ok = mw->good != 0;
 	else {
 		source = mirror_source(mc);
@@ -496,7 +526,11 @@ mirror_write_done(struct buf *bp)
 	mutex_enter(&mc->mtx);
 	if (bp->b_error == 0 && bp->b_resid == 0)
 		mw->good |= 1U << leg;
-	else
+	else if (leg == 0 && mirror_needs_first(mc)) {
+		printf("dm mirror: write error on %s\n",
+		    mc->leg[leg].pdev->udev_name);
+		mw->source_error = true;
+	} else
 		mirror_fail_leg(mc, leg);
 	last = --mw->pending == 0;
 	mutex_exit(&mc->mtx);
@@ -527,6 +561,7 @@ mirror_write_start(struct mirror_config *mc, struct buf *bp)
 	mw->first = first;
 	mw->last = last;
 	mw->good = 0;
+	mw->source_error = false;
 
 	mutex_enter(&mc->mtx);
 	if (mc->copy_first <= last && mc->copy_last >= first) {
