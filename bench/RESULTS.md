@@ -39,11 +39,28 @@ Synchronous 4K writes: 1223 IOPS with 1 thread, 2393 with 8.
 - Large reads stop at about 111 MB/s whatever the pattern.  The disk is not
   reached over a network: the hypervisor keeps it on a consumer SATA SSD
   shared with the other virtual machines, whose link came up at 1.5 Gbit/s
-  (both SSDs do 6 Gbit/s; they hang from the onboard AHCI ports).  A direct
-  read on the host gives 138 MB/s.  This does not explain the small random
-  reads or the write figures.
+  (both SSDs do 6 Gbit/s; they hang from the onboard AHCI ports).
 - Writes do not gain from more threads with 64K or 1M blocks; past 8 threads
   they lose throughput and latency reaches seconds.
 - Random 4K reads stop at about 1800 per second.
 - Reads may be served from a cache below the VM, the 20 GiB span being
   small.  Whether `--fsync` reaches the disk on a raw device was not checked.
+
+## Cause of the slow random reads
+
+4 KB random reads on the hypervisor, without the virtual machine involved:
+
+| Where | 1 thread | 32 threads |
+| --- | --- | --- |
+| Start of the SSD, probably mostly never written | 3049 | 18954 |
+| The volume behind sd1, real data | 868 | 1236 |
+| Inside the VM, sd1 | 1010 | 1832 |
+
+With the VM load running, `iostat` on the hypervisor showed a queue of 30
+requests at the SSD and 17 ms per read.  The SSD itself is slow at reading
+data spread over it; virtualization and NetBSD are not the limit.  The drive
+has no DRAM, which explains this.  The region had been written at random by
+the earlier tests, so this is close to its worst case.
+
+The SSD is healthy (1% of its endurance used, no media or link CRC errors).
+It reports 90 unexpected power losses.
