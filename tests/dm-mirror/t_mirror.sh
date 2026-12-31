@@ -2,7 +2,7 @@
 # Mirror target: initial copy, writes while copying, suspend, table switches.
 . $(dirname $0)/rumpenv.sh
 fail() { echo "FAIL: $*"; dm_stop; exit 1; }
-SECT=32768		# 16 MiB
+SECT=131072		# 64 MiB
 synced() { dms status v | awk '{ split($(NF-4), a, "/"); exit a[1] != a[2] }'; }
 waitsync()
 {
@@ -32,9 +32,9 @@ stop_writer()
 same() { cmp -s $W/model $1 || fail "$2: $(basename $1) differs from the model"; }
 
 rm -rf $W; mkdir -p $W
-dd if=/dev/urandom of=$W/disk0 bs=1m count=16 2>/dev/null
+dd if=/dev/urandom of=$W/disk0 bs=1m count=64 2>/dev/null
 cp $W/disk0 $W/model
-dm_start 2 16 || fail start
+dm_start 2 64 || fail start
 
 LINEAR="0 $SECT linear /d0 0"
 MIRROR="0 $SECT mirror core 1 64 2 /d0 0 /d1 0"
@@ -52,7 +52,7 @@ dms suspend v || fail "suspend during copy"
 a=$(dms status v); sleep 1; b=$(dms status v)
 [ "$a" = "$b" ] || fail "copy ran while suspended: $a / $b"
 echo "status suspended:    $a"
-case "$a" in *" 512/512 "*) fail "copy finished before the suspend, nothing tested";; esac
+case "$a" in *" 2048/2048 "*) fail "copy finished before the suspend, nothing tested";; esac
 dms resume v || fail "resume 2"
 waitsync
 echo "status synced:       $(dms status v)"

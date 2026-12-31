@@ -76,6 +76,9 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #define MIRROR_LOG_BLOCK	4096
 #define MIRROR_LOG_BITS		(MIRROR_LOG_BLOCK * NBBY)
 #define MIRROR_CLEAN_TICKS	(5 * hz)
+/* Bytes copied at a time, with one request per MAXPHYS all in flight. */
+#define MIRROR_COPY_WINDOW	(4 * 1024 * 1024)
+#define MIRROR_COPY_REQS	(MIRROR_COPY_WINDOW / MAXPHYS)
 
 struct mirror_log_header {
 	uint64_t magic;
@@ -144,7 +147,8 @@ struct mirror_config {
 	uint8_t *insync;		/* bitmap: the region is equal */
 	uint32_t nsynced;
 	uint32_t copy_next;		/* no region below needs copying */
-	uint64_t copying;		/* region being copied */
+	uint64_t copy_first;		/* regions being copied, */
+	uint64_t copy_last;		/*   empty if first > last */
 	uint32_t *busy;			/* writes in flight per region */
 	uint8_t *recent;		/* bitmap: written lately */
 	uint8_t *marks;			/* bitmap on the log device */
@@ -203,6 +207,45 @@ mirror_io(dm_pdev_t *pdev, int rw, uint64_t blkno, void *data, size_t len)
 	if (error == 0 && bp->b_resid != 0)
 		error = EIO;
 	putiobuf(bp);
+
+	return error;
+}
+
+/*
+ * Transfer "len" bytes as requests of at most MAXPHYS, all issued at once.
+ * Only from thread context.
+ */
+static int
+mirror_io_window(dm_pdev_t *pdev, int rw, uint64_t blkno, uint8_t *data,
+    size_t len)
+{
+	struct buf *bp[MIRROR_COPY_REQS];
+	size_t off, n;
+	unsigned int i, nreqs;
+	int error = 0;
+
+	KASSERT(len <= MIRROR_COPY_WINDOW);
+
+	for (off = 0, nreqs = 0; off < len; off += n, nreqs++) {
+		n = MIN(len - off, MAXPHYS);
+		bp[nreqs] = getiobuf(NULL, true);
+		bp[nreqs]->b_flags = rw;
+		bp[nreqs]->b_cflags = BC_BUSY;
+		bp[nreqs]->b_data = data + off;
+		bp[nreqs]->b_bcount = n;
+		bp[nreqs]->b_bufsize = bp[nreqs]->b_resid = n;
+		bp[nreqs]->b_blkno = blkno + off / DEV_BSIZE;
+		VOP_STRATEGY(pdev->pdev_vnode, bp[nreqs]);
+	}
+	for (i = 0; i < nreqs; i++) {
+		int e = biowait(bp[i]);
+
+		if (e == 0 && bp[i]->b_resid != 0)
+			e = EIO;
+		if (e != 0)
+			error = e;
+		putiobuf(bp[i]);
+	}
 
 	return error;
 }
@@ -486,7 +529,7 @@ mirror_write_start(struct mirror_config *mc, struct buf *bp)
 	mw->good = 0;
 
 	mutex_enter(&mc->mtx);
-	if (mc->copying >= first && mc->copying <= last) {
+	if (mc->copy_first <= last && mc->copy_last >= first) {
 		bufq_put(mc->held, bp);
 		goto queued;
 	}
@@ -829,41 +872,50 @@ mirror_can_copy(struct mirror_config *mc)
 	return good >= 2 && mirror_source(mc) >= 0;
 }
 
-/* Copy the next region that needs it.  Called and returns with mtx held. */
+/*
+ * Copy the next run of regions that need it, up to a window of them (or one,
+ * if larger).  Called and returns with mtx held.
+ */
 static void
 mirror_copy_next(struct mirror_config *mc, void *data)
 {
 	uint64_t blkno, end;
-	uint32_t region;
+	uint32_t first, last, region, max;
 	unsigned int i, source, failed;
 	struct buf *bp;
 	size_t len;
 	int error = 0;
 
-	for (region = mc->copy_next; region < mc->nregions; region++)
-		if (!bit_get(mc->insync, region))
+	for (first = mc->copy_next; first < mc->nregions; first++)
+		if (!bit_get(mc->insync, first))
 			break;
-	if (region == mc->nregions) {
+	if (first == mc->nregions) {
 		mc->copy_next = 0;
 		return;
 	}
-	mc->copy_next = region;
+	mc->copy_next = first;
+	max = MAX(1, MIRROR_COPY_WINDOW / DEV_BSIZE / mc->region_size);
+	for (last = first; last + 1 < mc->nregions && last - first + 1 < max &&
+	    !bit_get(mc->insync, last + 1); last++)
+		continue;
 
 	/* Hold new writes and let the running ones finish. */
-	mc->copying = region;
-	while (mc->busy[region] != 0)
-		cv_wait(&mc->cv, &mc->mtx);
+	mc->copy_first = first;
+	mc->copy_last = last;
+	for (region = first; region <= last; region++)
+		while (mc->busy[region] != 0)
+			cv_wait(&mc->cv, &mc->mtx);
 	source = mirror_source(mc);
 	failed = mc->failed;
 	mutex_exit(&mc->mtx);
 
-	blkno = region * mc->region_size;
-	end = MIN(blkno + mc->region_size, mc->length);
+	blkno = first * mc->region_size;
+	end = MIN((last + 1) * mc->region_size, mc->length);
 
 	for (; error == 0 && blkno < end; blkno += len / DEV_BSIZE) {
-		len = MIN((end - blkno) * DEV_BSIZE, MAXPHYS);
+		len = MIN((end - blkno) * DEV_BSIZE, MIRROR_COPY_WINDOW);
 
-		error = mirror_io(mc->leg[source].pdev, B_READ,
+		error = mirror_io_window(mc->leg[source].pdev, B_READ,
 		    mc->leg[source].offset + blkno, data, len);
 		if (error) {
 			printf("dm mirror: read error on %s, copy stopped\n",
@@ -876,7 +928,7 @@ mirror_copy_next(struct mirror_config *mc, void *data)
 		for (i = 0; i < mc->nlegs; i++) {
 			if (i == source || (failed & (1U << i)))
 				continue;
-			if (mirror_io(mc->leg[i].pdev, B_WRITE,
+			if (mirror_io_window(mc->leg[i].pdev, B_WRITE,
 			    mc->leg[i].offset + blkno, data, len) == 0)
 				continue;
 			mutex_enter(&mc->mtx);
@@ -888,14 +940,17 @@ mirror_copy_next(struct mirror_config *mc, void *data)
 
 	mutex_enter(&mc->mtx);
 	if (error == 0) {
-		bit_put(mc->insync, region);
-		if (++mc->nsynced == mc->nregions && !mc->initialized) {
+		for (region = first; region <= last; region++)
+			bit_put(mc->insync, region);
+		mc->nsynced += last - first + 1;
+		if (mc->nsynced == mc->nregions && !mc->initialized) {
 			mc->initialized = true;
 			if (mc->log != NULL)
 				mc->header_dirty = true;
 		}
 	}
-	mc->copying = MIRROR_NO_REGION;
+	mc->copy_first = MIRROR_NO_REGION;
+	mc->copy_last = 0;
 	while ((bp = bufq_get(mc->held)) != NULL) {
 		mutex_exit(&mc->mtx);
 		mirror_write_start(mc, bp);
@@ -908,10 +963,9 @@ mirror_worker(void *arg)
 {
 	struct mirror_config *mc = arg;
 	struct mirror_read *mr;
-	void *data;
+	void *data = NULL;	/* copy buffer, only while copying */
 	int cleaned;
 
-	data = kmem_alloc(MAXPHYS, KM_SLEEP);
 	cleaned = getticks();
 
 	mutex_enter(&mc->mtx);
@@ -939,7 +993,19 @@ mirror_worker(void *arg)
 			cleaned = getticks();
 			mutex_enter(&mc->mtx);
 		} else if (mirror_can_copy(mc)) {
+			if (data == NULL) {
+				mutex_exit(&mc->mtx);
+				data = kmem_alloc(MIRROR_COPY_WINDOW,
+				    KM_SLEEP);
+				mutex_enter(&mc->mtx);
+				continue;
+			}
 			mirror_copy_next(mc, data);
+		} else if (data != NULL) {
+			mutex_exit(&mc->mtx);
+			kmem_free(data, MIRROR_COPY_WINDOW);
+			data = NULL;
+			mutex_enter(&mc->mtx);
 		} else {
 			cv_timedwait(&mc->cv, &mc->mtx,
 			    mc->log != NULL ? MIRROR_CLEAN_TICKS : 0);
@@ -949,7 +1015,8 @@ mirror_worker(void *arg)
 
 	/* The device is quiet: leave a clean log behind. */
 	mirror_unmark(mc, true);
-	kmem_free(data, MAXPHYS);
+	if (data != NULL)
+		kmem_free(data, MIRROR_COPY_WINDOW);
 
 	mutex_enter(&mc->mtx);
 	mc->running = false;
@@ -1012,7 +1079,8 @@ dm_target_mirror_init(dm_table_entry_t *table_en, int argc, char **argv)
 	mc->length = table_en->length;
 	mc->nregions = howmany(mc->length, region_size);
 	mc->nosync = nosync;
-	mc->copying = MIRROR_NO_REGION;
+	mc->copy_first = MIRROR_NO_REGION;
+	mc->copy_last = 0;
 	mutex_init(&mc->mtx, MUTEX_DEFAULT, IPL_NONE);
 	cv_init(&mc->cv, "dmmirror");
 	bufq_alloc(&mc->held, "fcfs", 0);
