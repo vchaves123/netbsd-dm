@@ -17,7 +17,8 @@ The first commit of each imported file is the unmodified original.
 
 - No `dmeventd`: a failed disk is shown by `dmsetup status` and on the
   console, and replacing it is manual.
-- Tested only on file-backed `vnd` disks on one amd64 machine.
+- Tested on one amd64 virtual machine, mostly on file-backed `vnd` disks; one
+  migration under load ran on its two SCSI disks.
 - After an unclean shutdown only the regions marked in the log are copied.
   With `--mirrorlog core` the whole volume is copied on every activation.
 
