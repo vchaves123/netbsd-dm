@@ -877,6 +877,14 @@ static int _lv_suspend(struct cmd_context *cmd, const char *lvid_s,
 		goto_out;
 
 	if (!info.exists || info.suspended) {
+		/*
+		 * Suspending a device also suspends the devices it is built
+		 * on, such as the pvmove mirror under a moving LV.  The
+		 * caller still resumes such a device on its own and resume
+		 * drops the memory lock count, so count it here too.
+		 */
+		if (info.exists && !error_if_not_suspended)
+			memlock_inc();
 		r = error_if_not_suspended ? 0 : 1;
 		goto out;
 	}
