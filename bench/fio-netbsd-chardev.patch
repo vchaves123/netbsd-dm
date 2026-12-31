@@ -1,0 +1,15 @@
+Without this fio cannot size a raw (character) disk on NetBSD, and threads
+starting at an offset silently do no I/O.
+
+--- os/os-netbsd.h	2020-03-12 14:12:50.000000000 -0300
++++ os/os-netbsd.h	2026-12-31 00:58:42.238964811 -0300
+@@ -48,6 +48,9 @@
+ 	return errno;
+ }
+ 
++#define FIO_HAVE_CHARDEV_SIZE
++#define chardev_size(f, bytes)	blockdev_size((f), (bytes))
++
+ static inline int blockdev_invalidate_cache(struct fio_file *f)
+ {
+ 	return ENOTSUP;

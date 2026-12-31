@@ -1,0 +1,45 @@
+# Raw disk profile: peregrino, sd1
+
+fio 3.19 (patched, see `fio-netbsd-chardev.patch`), `disk-profile.sh`, 20 s per
+test, 20 GiB span filled with random data, 2026-12-31.  The disk is a 100 GB
+virtio-scsi disk of a VM on shared storage.  One run of each test.
+
+`T` is the number of threads, each with one request outstanding.
+
+## Throughput, MB/s (IOPS)
+
+| Block | T | Seq. read | Seq. write | Random read | Random write |
+| --- | --- | --- | --- | --- | --- |
+| 4K | 1 | 6.7 (1719) | 8.9 (2285) | 3.9 (1010) | 6.1 (1552) |
+| 4K | 8 | 9.2 (2363) | 41.1 (10518) | 6.6 (1682) | 10.5 (2680) |
+| 4K | 32 | 17.3 (4434) | 27.6 (7074) | 7.2 (1832) | 10.9 (2796) |
+| 64K | 1 | 63 (1014) | 59 (951) | 38 (609) | 29 (468) |
+| 64K | 8 | 111 (1774) | 42 (670) | 102 (1639) | 19 (297) |
+| 64K | 32 | 111 (1777) | 26 (411) | 113 (1800) | 24 (376) |
+| 1M | 1 | 63 | 46 | 66 | 60 |
+| 1M | 8 | 111 | 42 | 89 | 59 |
+| 1M | 32 | 111 | 25 | 112 | 20 |
+
+## Latency
+
+| Test | T | Mean | 99th percentile |
+| --- | --- | --- | --- |
+| Random read 4K | 1 | 0.9 ms | 3.7 ms |
+| Random read 4K | 32 | 17 ms | 36 ms |
+| Random write 4K | 1 | 0.6 ms | 0.5 ms |
+| Random write 4K, `--fsync=1` | 1 | 0.6 ms | 0.5 ms |
+| Random write 1M | 32 | 1.6 s | 4.5 s |
+| Seq. write 1M | 32 | 1.2 s | 8.3 s |
+
+Mixed 8K random, 70% reads, 8 threads: 1418 read and 621 write IOPS.
+Synchronous 4K writes: 1223 IOPS with 1 thread, 2393 with 8.
+
+## Reading the numbers
+
+- Large reads stop at about 111 MB/s whatever the pattern.  That is what a
+  1 Gbit/s link gives, probably the storage network (not verified).
+- Writes do not gain from more threads with 64K or 1M blocks; past 8 threads
+  they lose throughput and latency reaches seconds.
+- Random 4K reads stop at about 1800 per second.
+- Reads may be served from the storage server's cache, the 20 GiB span being
+  small.  Whether `--fsync` reaches the disk on a raw device was not checked.
