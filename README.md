@@ -33,7 +33,7 @@ The first commit of each imported file is the unmodified original.
 | `sys/dev/dm` | suspend/resume, stacked devices, mirror target |
 | `sys/modules/dm`, `sys/rump/dev/lib/libdm` | build the mirror target |
 | `external/gpl2/lvm2` | dependency numbers and mirror log header |
-| `tests/dm-mirror` | tests; `t_suspend` and `t_mirror` run under rump |
+| `tests/dm-mirror` | tests, and tests of the tests |
 
 ## Build
 
@@ -51,6 +51,10 @@ with `modload` and run the new `lvm` from the object directory.
 
 ## Tests
 
-The tests other than the two rump ones use `vnd0` to `vnd3`, create and
-destroy the volume group `dmtest`, and the `*_crash` ones reboot the machine
-(`start`, then `resume` once it is back).  Run them only on a test machine.
+`sh tests/dm-mirror/run.sh` runs all of them and gives one verdict.  They load
+the module, use `vnd0` to `vnd3`, and create and destroy the volume group
+`dmtest`, so run them only on a test machine.  What a `PASS` means, and why it can
+be trusted, is in [their README](tests/dm-mirror/README.md).
+
+They were rewritten after the last change of the driver and of `lvm`, and have
+not been run with either of them yet.

@@ -1,0 +1,137 @@
+# Tests of mirrors, pvmove and lvconvert
+
+These tests know what a mirror is for, not how the driver does it.  When one of
+them fails, the driver, `lvm` or the test may be wrong, but a `PASS` has to mean
+that everything was looked at.
+
+## Running them
+
+```sh
+sh run.sh              # everything; needs root and some hours
+sh run.sh t_fail.kernel t_pvmove    # only these
+sh run.sh -n           # only show whether the plans of the tests add up
+sh t_power.sh start    # by hand: the machine goes down
+sh t_power.sh resume   # when it is back
+```
+
+They run what was built in the object directory, never what is installed, and
+refuse to start if a source file has changed since then.  They need a NetBSD
+machine that nobody else uses, with `vnd0` to `vnd3` free: the `dm` module is
+loaded again, and the volume group `dmtest` comes and goes.  About 17 GB are used
+in `/var/tmp/dm-mirror`, where the logs are as well; set `WORK` for another place.
+
+### At the same time
+
+`run.sh` runs two tests at a time: one with the driver in a rump server and one
+with the driver in the kernel.  Each test has a directory of its own, with its
+disks and all that it says, so nothing gets mixed up.  Locks see to the rest:
+
+| | Together? |
+| --- | --- |
+| tests in a rump server, `selftest.sh`, tests with `-n` or `DRY=1` | any number |
+| tests in the kernel, and all that use `lvm` | one per machine: they load the driver again, use the same `vnd` disks and look at every message of the kernel |
+| the same test twice, `run.sh` twice, `mutants.sh` twice | not with the same `WORK` |
+
+What cannot run now says so and fails, after five seconds.  To save more time, take
+several machines and give each of them some of the names.  On a busy machine a
+test may fail because something took too long, or came too late to be seen: run it
+again on its own.
+
+`run.sh` begins with `selftest.sh` and `mutants.sh`, which take about 25 minutes
+on four processors, but not again as long as the tests and the kernel stay the
+same.
+
+### What was tested
+
+A verdict is about the sources whose checksums are in `run/sources` there.  In the
+repository, this shows the files that are not the same:
+
+```sh
+git ls-files sys external | xargs cksum | grep -vxFf sources
+```
+
+## What has to be true
+
+| | Guarantee | Shown by |
+| --- | --- | --- |
+| G1 | No acknowledged write is lost. | all of them |
+| G2 | A write that was cut off, or failed, is there or not; once somebody has read one of the two, it stays. | `t_crash` `t_fail` `t_lvm_crash` |
+| G3 | Nothing outside of the volume is touched. | `t_mirror` `t_size` |
+| G4 | Copies that are said to be equal are equal, and right. | `t_mirror` `t_crash` `t_lvconvert` |
+| G5 | One dead disk, with a copy or with the log, stops neither reads nor writes, and the kernel says so. | `t_fail` `t_replace` |
+| G6 | If all disks are away for a moment, nothing is lost. | `t_fail` |
+| G7 | A volume can be used while it is copied, moved or converted. | `t_mirror` `t_pvmove` `t_lvconvert` |
+| G8 | A crash at any moment is harmless. | `t_crash` `t_lvm_crash` `t_power` |
+| G9 | The machine starts without one of the disks. | `t_boot` |
+| G10 | The copy on a new disk is as good as the one it replaces. | `t_replace` |
+| G11 | A command tells the truth, comes to an end, and changes nothing if it refuses. | all with `lvm` |
+| G12 | No command removes the only complete copy. | `t_lvconvert` `t_stale` |
+| G13 | What was interrupted can be continued or given up. | `t_pvmove` `t_lvconvert` `t_lvm_crash` |
+| G14 | Nothing is left behind. | all of them |
+| G15 | Volumes without a mirror work as before. | `t_suspend` `t_plain` |
+| G16 | A sector that cannot be read is taken from the other copy.  If there is none, only that sector is lost, and `pvmove` says that it cannot go on. | `t_fail` `t_refusing` `t_pvmove` |
+
+Some of this is a decision, and others are possible:
+
+- The volume goes on when the disk with the log dies.  Then nobody can know which
+  writes a crash has cut off, so in that case the copies may differ there; all
+  that was acknowledged is on both of them.
+- With the log in memory (`--mirrorlog core`) the first copy is the source of the
+  next one.  When its disk dies, everything can still be read, but writes may
+  fail, as they would be lost when that disk is back.
+- A command may refuse to work on a volume with a dead disk, or while a copy is
+  being made, but not harm the data.
+
+## Why a PASS can be trusted
+
+`check.sh` starts from the opposite: a case has failed unless it reaches its end
+with exactly the checks it had planned, no command said anything that was not
+expected, the kernel neither, all data was compared after the last write, and
+nothing is left on the machine.  A command that is refused has to be refused for
+the expected reason, and a disk that is said to be gone, or old, is looked at to
+make sure that it is.  `iocheck` writes sectors that can be told from
+each other, keeps a model of what has to be where, outside of the volume, and
+compares it with the volume and with every copy on its disk.
+
+The tests are tested as well, and `run.sh` does nothing before that has worked:
+
+- `selftest.sh` puts the parts they are made of in front of something wrong, such
+  as a command that hangs, a sector that is stale, a check that was not made, or
+  a driver that was built from other sources.
+- `mutants.sh` runs `t_suspend`, `t_mirror`, `t_crash`, `t_size`, `t_fail` and
+  `t_refusing` with `fakedm`, a program that does what the driver has to do.
+  They have to pass.  Then it makes one mistake after the other, and each time
+  the right case has to fail, for the right reason.
+
+Some mistakes show only for a moment, such as when a copy is made equal again
+after a crash.  A test that comes too late for that has seen nothing, so it has to
+prove that it was there in time, or it fails.
+
+The tests with `lvm` have no such counterpart: only their parts are tested, and
+their plans.
+
+## What they do not show
+
+- Disks that lose what they have acknowledged when the power fails.  Here the
+  disks are files, and `t_power` does not turn off the storage below.
+- What only the assertions of the driver would notice, unless the module was built
+  with `DIAGNOSTIC`; `run.sh` says so.  The rump kernel has them.
+- How fast it is, and what happens when memory runs out.
+- Other machines than amd64, other sector sizes than 512 bytes.
+
+## Files
+
+| | |
+| --- | --- |
+| `run.sh` | all tests, and the verdict |
+| `check.sh` | plans, commands, kernel messages, verdicts |
+| `io.sh` `iocheck.c` | reads and writes that are verified |
+| `limit.c` | ends commands that hang |
+| `dm.sh` | volumes made with `dmsetup` |
+| `driver.sh` | finds, checks and loads what is tested |
+| `rumpenv.sh` | the driver in a rump kernel, disks are files |
+| `kernelenv.sh` | the driver in the kernel, on `vnd` disks that can fail |
+| `lvmenv.sh` | the same with `lvm` |
+| `fakeenv.sh` `fakedm.c` | no driver, to test the tests |
+| `selftest.sh` `mutants.sh` | the tests of the tests |
+| `io_loop.sh` | load on a file system, to be used by hand |

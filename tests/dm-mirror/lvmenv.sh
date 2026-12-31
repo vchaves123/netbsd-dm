@@ -1,52 +1,673 @@
-# Sourced by the LVM tests, which run on the real kernel: three file-backed
-# vnd disks and an LVM configuration that sees nothing else.
-# Needs root, the new dm module loaded and vnd0-vnd2 free.
-# An lvm built from the patched sources, if present, goes first.
-PATH=/root/dm/bin:$PATH:/sbin:/usr/sbin
-W=${W:-/root/dm/lvm}
-export LVM_SYSTEM_DIR=$W/etc
+# lvmenv.sh: logical volumes in the running kernel.  Sourced by the tests.
+#
+# The physical volumes are vnd0 to vnd3, all in the volume group dmtest, and lvm
+# sees nothing else.  The logical volumes are lv0, lv1 and so on, and this is
+# also how the functions of io.sh know them.  The functions that make one check
+# of the plan say so with "ok".
+#
+#	disks <n> <MiB> [<at>]	new physical volumes, 0 to n-1; if the last one is
+#				given, disk 0 refuses all writes to the MiB
+#				that starts there
+#	tray_disks <n> <MiB>	the same on a tray (kernelenv.sh), 3 at most
+#	power_off, power_on	for these: every disk stops at one instant
+#	pull <n>, plug <n>	take a disk away, and put it back
+#	restart			the machine is started again; or step by step:
+#	machine_off, lose <n>, machine_on, system_start
+#	linear_lv <name> <MiB> <disk>...
+#	mirrored_lv <name> <MiB> <log disk> <disk>...
+#	pv <n>			disk n, as lvm knows it
+#	raw <name>		the raw device of a logical volume
+#	dmname <name>		what dmsetup calls it
+
+ON=
+. "${LIB:-$(dirname "$0")}/kernelenv.sh"
+
 VG=dmtest
-PV0=/dev/rvnd0d PV1=/dev/rvnd1d PV2=/dev/rvnd2d
-RLV=/dev/mapper/r$VG-lv0
-LV=/dev/mapper/$VG-lv0
 
-lvm_attach()
+env_begin()
 {
-	mkdir -p $LVM_SYSTEM_DIR $W/mnt
-	printf 'devices {\n    filter = [ "a|^/dev/rvnd[0-9]d$|", "r|.*|" ]\n}\n' \
-	    >$LVM_SYSTEM_DIR/lvm.conf
-	for i in 0 1 2; do
-		vnconfig -l vnd$i | grep -q 'not in use' &&
-		    vnconfig vnd$i $W/pv$i.img
+	kernel_may 'Error target init function called!!'
+	export LVM_SYSTEM_DIR="$C/etc"
+	mkdir "$C/etc" "$C/mnt"
+	printf 'y\ny\ny\ny\ny\ny\ny\ny\n' >"$C/yes"
+	ALSO=
+	PULLED=
+	TRAY=
+}
+
+pv()
+{
+	echo "/dev/rvnd${1}d"
+}
+
+raw()
+{
+	echo "/dev/mapper/r$VG-$1"
+}
+
+dmname()
+{
+	echo "$VG-$1"
+}
+
+#
+# The lvm commands.  These are all the things they may say if they work.
+#
+
+lvm_says()
+{
+	local lv='lv[0-9]' pv='/dev/rvnd[0-9]d?' says= size='[0-9.]+ [KMGT]i?B'
+	local vglv="$VG/lv[0-9]"
+
+	case $1 in
+	pvcreate)
+		says="Physical volume \"$pv\" successfully created" ;;
+	vgcreate|vgremove|vgextend)
+		says="Volume group \"$VG\" successfully (crea|remo|exten)"
+		says="$says(t|v|d)ed|Logical volume \"$lv\" successfully removed" ;;
+	vgreduce)
+		says="Removed \"$pv\" from volume group \"$VG\""
+		says="$says|Wrote out consistent volume group $VG"
+		says="$says|(The log|Log) device for $vglv has failed\."
+		says="$says|WARNING: Bad device removed from mirror volume, $vglv"
+		says="$says|WARNING: Mirror volume, $vglv (disk log removed|"
+		says="${says}converted to linear) due to device failure\." ;;
+	vgscan)
+		says="Reading all physical volumes\.  This may take a while"
+		says="$says\.\.\.|Found volume group \"$VG\" using metadata"
+		says="$says type lvm2" ;;
+	vgchange)
+		says="[0-9]+ logical volume\(s\) in volume group \"$VG\" now"
+		says="$says active" ;;
+	lvcreate)
+		says="Logical volume \"$lv\" created"
+		case " $* " in
+		*" --nosync "*)
+			says="$says|WARNING: New mirror won't be synchronised\."
+			says="$says Don't read what you didn't write!" ;;
+		esac ;;
+	lvremove)
+		says="Logical volume \"$lv\" successfully removed" ;;
+	lvrename)
+		says="Renamed \"$lv\" to \"$lv\" in volume group \"$VG\"" ;;
+	lvchange)
+		says="Logical volume \"$lv\" changed" ;;
+	lvextend|lvreduce)
+		says="Extending [0-9]+ mirror images\."
+		says="$says|(Extend|Reduc)ing logical volume $lv to $size"
+		says="$says|Logical volume $lv successfully resized"
+		says="$says|WARNING: Reducing active( and open)? logical volume"
+		says="$says to $size|THIS MAY DESTROY YOUR DATA"
+		says="$says \(filesystem etc\.\)" ;;
+	lvconvert)
+		says="$lv: Converted: [0-9.]+%"
+		says="$says|Logical volume $lv converted\." ;;
+	pvmove)
+		says="$pv: Moved: [0-9.]+%"
+		says="$says|Skipping mirror (LV|log LV|image LV) ${lv}[a-z0-9_]*" ;;
+	esac
+	case " $* " in
+	*" --partial "*)
+		says="$says|Partial mode\. Incomplete volume groups will be"
+		says="$says activated read-only\." ;;
+	esac
+	echo " *($says)${ALSO:+|$ALSO}"
+}
+
+# From now on a disk is missing, and every command may say so.
+missing_disk()
+{
+	ALSO="  /dev/rvnd[0-9]d?: (read|write) failed after 0 of [0-9]+ at"
+	ALSO="$ALSO [0-9]+: (Device not configured|Input/output error)"
+	ALSO="$ALSO|  Couldn't find device with uuid '[^']*'\."
+}
+
+# lvm_ok [-t seconds] <command> [argument]...  If it asks something, the answer
+# is yes, but the question is not on the list of what it may say.
+lvm_ok()
+{
+	local limit=300
+
+	case $1 in
+	-t) limit=$2; shift 2 ;;
+	esac
+	cmd -i "$C/yes" -t "$limit" -o "$(lvm_says "$@")" lvm "$@"
+}
+
+lvm_out()
+{
+	out -t 120 -o "$ALSO" lvm "$@"
+}
+
+# lvm_refused <reason> <command> [argument]...: a mistake in the command would be
+# refused as well, so it has to be for this reason.  (ok)
+lvm_refused()
+{
+	local why="$1"
+
+	shift
+	refused -w "  $why" -t 120 lvm "$@"
+}
+
+lvm_either()
+{
+	either -i "$C/yes" -t 300 -o "$(lvm_says "$@")" lvm "$@"
+}
+
+# lvm_start <name> [-t seconds] <command> [argument]...: until "finish <name>"
+lvm_start()
+{
+	local name="$1" limit=600
+
+	shift
+	case $1 in
+	-t) limit=$2; shift 2 ;;
+	esac
+	start "$name" -t "$limit" -o "$(lvm_says "$@")" lvm "$@"
+}
+
+no_lvm()
+{
+	! pgrep -x lvm >/dev/null
+}
+
+# The lvm that works in the background, if any, has to come to an end.
+lvm_idle()
+{
+	wait_for 120 "lvm in the background to end" no_lvm
+}
+
+#
+# Disks.
+#
+
+only_our_disks()
+{
+	printf 'devices {\n\tfilter = [ "a|^/dev/rvnd[0-%d]d$|", "r|.*|" ]\n' \
+	    $((DISKS - 1)) >"$C/etc/lvm.conf"
+	printf '\twrite_cache_state = 0\n}\n' >>"$C/etc/lvm.conf"
+}
+
+_group()
+{
+	local i=0 all=
+
+	only_our_disks
+	while [ $i -lt $DISKS ]; do
+		all="$all $(pv $i)"
+		i=$((i + 1))
 	done
-	return 0
+	lvm_ok pvcreate -ff -y $all
+	lvm_ok vgcreate $VG $all
 }
 
-lvm_cleanup()
+disks()
 {
-	umount $W/mnt 2>/dev/null
-	lvm vgremove -f $VG >/dev/null 2>&1
-	for i in 0 1 2; do vnconfig -u vnd$i 2>/dev/null; done
-	rm -f $W/pv?.img
+	DISKS=$1 MB=$2
+	all_vnds "${3:-}"
+	_group
 }
 
-# lvm_setup <size of lv0> <MiB per disk>
-lvm_setup()
+tray_disks()
 {
-	lvm_cleanup
-	mkdir -p $W
-	for i in 0 1 2; do
-		dd if=/dev/zero of=$W/pv$i.img bs=1m count=$2 2>/dev/null
+	local i=0
+
+	DISKS=$1 MB=$2
+	tray $(($1 * $2 * 21 / 20 + 40))
+	while [ $i -lt "$1" ]; do
+		vnd "$i" "$2" "$C/tray"
+		i=$((i + 1))
 	done
-	lvm_attach
-	lvm pvcreate -ff -y $PV0 $PV1 $PV2 >/dev/null &&
-	lvm vgcreate $VG $PV0 $PV1 $PV2 >/dev/null &&
-	lvm lvcreate -L $1 -n lv0 $VG $PV0 >/dev/null
+	_group
 }
 
-# The disks lv0 currently lives on, e.g. "/dev/rvnd1(0)".
-lv_devices()
+pull()
 {
-	lvm lvs --noheadings -o devices $VG/lv0 2>/dev/null | tr -d ' ' |
-	    tr '\n' ' ' | sed 's/ $//'
+	cmd vnconfig -F -u "vnd$1"
+	lose "$1"
+}
+
+lose()
+{
+	PULLED="$PULLED $1"
+	missing_disk
+}
+
+# (ok)
+is_gone()
+{
+	is "disk $1" "$(out vnconfig -l "vnd$1")" "vnd$1: not in use"
+}
+
+# The volume group has no longer anything to do with the disks that are missing.
+forget_lost_disks()
+{
+	ALSO=
+}
+
+is_pulled()
+{
+	case " $PULLED " in
+	*" $1 "*) return 0 ;;
+	esac
+	return 1
+}
+
+plug()
+{
+	local n left=
+
+	cmd vnconfig "vnd$1" "$(cat "$C/vnd$1")"
+	for n in $PULLED; do
+		[ "$n" = "$1" ] || left="$left $n"
+	done
+	PULLED=$left
+	[ -n "$left" ] || ALSO=
+}
+
+# Everything has to come off in the end, without force.
+env_finish()
+{
+	local i=0
+
+	[ -n "${DISKS:-}" ] || return 0
+	lvm_idle
+	lvm_ok vgremove -f $VG
+	is_no_volume_left
+	while [ $i -lt $DISKS ]; do
+		is_pulled "$i" || cmd vnconfig -u "vnd$i"
+		i=$((i + 1))
+	done
+	[ -z "$TRAY" ] || tray_gone
+}
+
+dm_names()
+{
+	dm_out ls | awk -v vg="$VG-" 'index($1, vg) == 1 { print $1 }'
+}
+
+is_no_volume_left()
+{
+	local left
+
+	left=$(dm_names)
+	[ -z "$left" ] || fail "the volume group is gone, but not" $left
+}
+
+# Nothing gets to any disk from now on.
+power_off()
+{
+	tray_off
+}
+
+power_on()
+{
+	restart
+}
+
+restart()
+{
+	machine_off
+	machine_on
+	system_start
+}
+
+# Processes and volumes are gone, whatever state they were in.
+machine_off()
+{
+	local pass name i=0
+
+	[ -n "$DRY" ] || no_lvm || pkill -9 -x lvm
+	wait_for 30 "lvm to die" no_lvm
+	for pass in 1 2 3 4 5 6; do
+		for name in $(dm_names); do
+			either -t 30 dmsetup resume "$name"
+			either -t 30 dmsetup remove "$name"
+		done
+	done
+	is_no_volume_left
+	while [ $i -lt $DISKS ]; do
+		is_pulled "$i" || cmd vnconfig -u "vnd$i"
+		i=$((i + 1))
+	done
+}
+
+machine_on()
+{
+	local i=0
+
+	[ -z "$TRAY" ] || tray_is_whole
+	while [ $i -lt $DISKS ]; do
+		is_pulled "$i" ||
+		    cmd vnconfig "vnd$i" "$(cat "$C/vnd$i")"
+		i=$((i + 1))
+	done
+}
+
+# These are the commands of /etc/rc.d/lvm.
+system_start()
+{
+	lvm_ok vgscan --mknodes --ignorelockingfailure
+	lvm_ok vgchange --ignorelockingfailure -a y
+}
+
+#
+# Volumes.
+#
+
+linear_lv()
+{
+	local name="$1" size="$2" disk all=
+
+	shift 2
+	for disk; do
+		all="$all $(pv "$disk")"
+	done
+	lvm_ok lvcreate -L "${size}M" -n "$name" $VG $all
+}
+
+mirrored_lv()
+{
+	local name="$1" size="$2" log="$3" disk all= copies
+
+	shift 3
+	copies=$#
+	for disk; do
+		all="$all $(pv "$disk")"
+	done
+	lvm_ok lvcreate -m $((copies - 1)) -L "${size}M" -n "$name" $VG $all \
+	    "$(pv "$log")"
+}
+
+# lv_io <name> <MiB>: fill it, for io_start.
+lv_io()
+{
+	io_new "$1" "$(raw "$1")" $(($2 * 2048))
+}
+
+# lv_file <name> <MiB>: a mounted file system on it, with a file of this size.
+# It is the file that io_start uses.
+lv_file()
+{
+	cmd -t 120 -o '.*' newfs -O 2 "$(raw "$1")"
+	mkdir "$C/mnt/$1"
+	cmd mount "/dev/mapper/$VG-$1" "$C/mnt/$1"
+	cmd dd if=/dev/zero of="$C/mnt/$1/data" bs=1m count="$2" msgfmt=quiet
+	io_new "$1" "$C/mnt/$1/data" $(($2 * 2048))
+}
+
+# lv_file_right <name>: nobody uses it any more, so look at the file system, and
+# at the file with nothing left in the cache.  It ends up unmounted.  (ok, twice)
+lv_file_right()
+{
+	local says='\*\* .* \(NO WRITE\)|\*\* File system is already clean'
+
+	says="$says|\*\* Last Mounted on .*|\*\* Phase [1-5] - .*"
+	says="$says|[0-9]+ files, .*, [0-9.]+% fragmentation\)"
+	cmd umount "$C/mnt/$1"
+	cmd -t 300 -o "$says" fsck_ffs -f -n "$(raw "$1")"
+	ok "the file system on $1 is fine"
+	cmd mount -o ro "/dev/mapper/$VG-$1" "$C/mnt/$1"
+	io_right "$1" "the file on $1"
+	cmd umount "$C/mnt/$1"
+}
+
+#
+# What is where.
+#
+
+_segments()
+{
+	lvm_out lvs -a --noheadings --segments --units s --nosuffix \
+	    --separator '|' -o lv_name,mirror_log,segtype,seg_start_pe,\
+seg_size,devices $VG
+}
+
+layout()
+{
+	_segments | layout_words
+}
+
+# These read what _segments prints.  In front of it, "pieces" also needs a line
+# with the size of an extent, and for each disk its name and the start of its
+# extents.
+_layout_awk='
+	BEGIN { FS = "|" }
+	{ gsub(/ /, "") }
+	NF == 1 { extent = $1 }
+	NF == 2 && $1 ~ /^\/dev\// { start_of[disk($1)] = $2 }
+	NF > 2 {
+		name = $1
+		gsub(/[][]/, "", name)
+		if (!(name in segs)) {
+			names[++count] = name
+			hidden[name] = $1 != name
+		}
+		n = ++segs[name]
+		logs[name] = $2
+		type[name, n] = $3
+		first[name, n] = $4
+		size[name, n] = $5
+		areas[name, n] = $6
+	}
+	function disk(dev) {
+		if (dev !~ /^\/dev\/rvnd[0-9]d?(\([0-9]+\))?$/)
+			return "?"
+		return substr(dev, 10, 1)
+	}
+	function base(area) {
+		sub(/\([0-9]+\)$/, "", area)
+		return area
+	}
+	function extent_of(area) {
+		sub(/^.*\(/, "", area)
+		return area + 0
+	}'
+
+# A line of "<volume>=<disks>": "1,2" are pieces one after the other, "1+2" two
+# copies, "1:2" stripes, and "/3" is the log.  A disk that is missing is "?", and
+# so is a hidden volume that belongs to none.  Pieces that follow each other on
+# the same disks count as one.
+layout_words()
+{
+	awk "$_layout_awk"'
+	function where(lv,	i, text, this, last) {
+		seen[lv] = 1
+		for (i = 1; i <= segs[lv]; i++) {
+			this = segment(lv, i)
+			if (this != last)
+				text = text (i > 1 ? "," : "") this
+			last = this
+		}
+		return text (logs[lv] == "" ? "" : "/" where(logs[lv]))
+	}
+	function segment(lv, i,	a, k, n, text, area, sign) {
+		sign = type[lv, i] == "mirror" ? "+" : ":"
+		n = split(areas[lv, i], a, ",")
+		for (k = 1; k <= n; k++) {
+			area = base(a[k])
+			text = text (k > 1 ? sign : "")
+			text = text (area in segs ? where(area) : disk(area))
+		}
+		return text
+	}
+	END {
+		for (c = 1; c <= count; c++)
+			if (!hidden[names[c]])
+				line = line " " names[c] "=" where(names[c])
+		for (c = 1; c <= count; c++)
+			if (!(names[c] in seen))
+				line = line " ?" names[c]
+		print substr(line, 2)
+	}'
+}
+
+# piece_words <volume>: "<copy> <first sector> <sectors> <disk> <first sector
+# there>" for every piece of every copy.  Fails if that is not all there is.
+piece_words()
+{
+	awk -v lv="$1" "$_layout_awk"'
+	function copy(c, part,	i, d) {
+		for (i = 1; i <= segs[part]; i++) {
+			d = disk(areas[part, i])
+			if (type[part, i] != "linear" || !(d in start_of))
+				bad = 1
+			print c, first[part, i] * extent, size[part, i], d, \
+			    start_of[d] + extent_of(areas[part, i]) * extent
+		}
+		if (segs[part] == 0)
+			bad = 1
+	}
+	END {
+		if (type[lv, 1] == "mirror") {
+			n = split(areas[lv, 1], a, ",")
+			for (k = 1; k <= n; k++)
+				copy(k, base(a[k]))
+			if (segs[lv] != 1)
+				bad = 1
+		} else
+			copy(1, lv)
+		exit bad || !extent
+	}'
+}
+
+_pieces()
+{
+	{
+		lvm_out vgs --noheadings --units s --nosuffix \
+		    -o vg_extent_size $VG
+		lvm_out pvs --noheadings --units s --nosuffix --separator '|' \
+		    -o pv_name,pe_start
+		_segments
+	} | piece_words "$1"
+}
+
+# vg_is <layout>...: the volumes are where they should be, or in another one of
+# these places, and all is in order.  (ok, 4 times)
+vg_is()
+{
+	local dm lvs
+
+	one_of "layout" "$(layout)" "$@"
+	lvm_ok vgck $VG
+	ok "vgck has nothing to say"
+	dm=$(dm_out info -c --noheadings --separator ' ' -o name,attr |
+	    awk -v vg="$VG-" 'index($1, vg) == 1 { print substr($1,
+	    length(vg) + 1), $2 }' | sort)
+	is "volumes without a live table, suspended, or with another table" \
+	    "$(echo "$dm" | awk '$2 !~ /^L--/ { printf "%s ", $1 }'
+	    echo none)" none
+	lvs=$(lvm_out lvs -a --noheadings -o lv_name $VG | tr -d '[] ' | sort)
+	is "volumes that the driver has" "$(echo "$dm" | cut -d ' ' -f 1)" \
+	    "$lvs"
+}
+
+# start_on_disk <volume>: the sector of its disk where it starts, if it is in one
+# piece.
+start_on_disk()
+{
+	[ -z "$DRY" ] || { echo 0; return; }
+	_pieces "$1" >"$C/pieces" || fail "cannot tell where $1 is"
+	[ $(($(wc -l <"$C/pieces"))) -eq 1 ] || fail "$1 is not in one piece"
+	cut -d ' ' -f 5 "$C/pieces"
+}
+
+# copies_right <volume> <copies>: every copy holds the right data, read directly
+# from the disks.  (ok, and one more for each copy)
+copies_right()
+{
+	_copies "$1" "$2" AAAAAAAA
+}
+
+# copies_true <volume> <copies>: every copy that is said to be good is good, but
+# there may be others.  (ok, and one more for each copy)
+copies_true()
+{
+	local name
+
+	name=$(dmname "$1")
+	alive
+	if [ -n "$DRY" ]; then
+		set -- "$1" "$2" 0 0 none
+	else
+		set -- "$1" "$2" $(mirror_state "$name")
+	fi
+	if [ "$5" = none ]; then
+		_copies "$1" "$2" A
+		return
+	fi
+	wait_for 300 "the copy of $1 to end" copy_over "$name"
+	set -- "$1" "$2" $(mirror_state "$name")
+	_copies "$1" "$2" "$5"
+}
+
+# copy_is_old <volume> <copy> <disk>: it misses something that was acknowledged,
+# or there would be nothing to test.  (ok)
+copy_is_old()
+{
+	alive
+	if [ -z "$DRY" ]; then
+		_pieces "$1" >"$C/pieces" || fail "cannot tell where $1 is"
+		set -- "$1" "$2" "$3" $(awk -v c="$2" -v d="$3" \
+		    '$1 == c && $4 == d { print $2, $3, $5 }' "$C/pieces")
+		[ $# -eq 6 ] || fail "copy $2 of $1 is not one piece of disk $3"
+		_refused -t 300 -w '.*wrong: sector [0-9]+ stale.*' \
+		    iocheck verify -k -s "$4" -c "$5" -o "$6" "$(disk "$3")" \
+		    "$C/$1.model"
+	fi
+	ok "copy $2 of $1 is old"
+}
+
+# _copies <volume> <copies> <health of each>
+_copies()
+{
+	local name="$1" copies="$2" health="$3"
+	local size letter=D now=0 total=0 c first n disk at
+
+	alive
+	if [ -n "$DRY" ]; then
+		while [ $total -le "$copies" ]; do
+			ok "a copy of $name"
+			total=$((total + 1))
+		done
+		io_seen "$name"
+		return
+	fi
+	size=$(_io "$name" size)
+	_pieces "$name" >"$C/pieces" || fail "cannot tell where $name is"
+	note "pieces of $name:" && cat "$C/pieces" >>"$C/log"
+	is "copies of $name" "$(tail -1 "$C/pieces" | cut -d ' ' -f 1)" \
+	    "$copies"
+	case $health in
+	*A*) ;;
+	*) fail "$name has no good copy: $health" ;;
+	esac
+	echo end >>"$C/pieces"
+	while read -r c first n disk at; do
+		if [ "$c" != $now ]; then
+			case $now$letter in
+			0?) ;;
+			?A) is "sectors of copy $now of $name" $total "$size" ;;
+			*) ok "copy $now of $name is not in use" ;;
+			esac
+			now=$c total=0
+			[ "$c" = end ] || letter=$(echo "$health" | cut -c "$c")
+		fi
+		[ "$c" != end ] || break
+		[ "$letter" = A ] || continue
+		# The volume may be larger than what is known of it.
+		[ $((first + n)) -le "$size" ] || n=$((size - first))
+		[ "$n" -gt 0 ] || continue
+		io_verify "$name" "$(disk "$disk")" "$at" "$first" "$n"
+		total=$((total + n))
+	done <"$C/pieces"
+	io_seen "$name"
+}
+
+# Take all volumes down and up again: is it on the disks, or only in memory?
+again()
+{
+	lvm_ok vgchange -a n $VG
+	is_no_volume_left
+	lvm_ok vgchange -a y $VG
 }

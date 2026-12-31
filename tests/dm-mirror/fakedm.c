@@ -1,0 +1,1301 @@
+/*
+ * fakedm: what the driver has to do, done in the simplest way by an ordinary
+ * process, to test the tests.  They have to pass with it, and if it makes a
+ * mistake on purpose, they have to find it.  See fakeenv.sh and mutants.sh.
+ *
+ *	fakedm server [-m mistake] disk ...	the "kernel"; disks are files
+ *	fakedm create|load name file		as dmsetup does
+ *	fakedm suspend|resume|remove|status|table name
+ *	fakedm info -c --noheadings -o attr name
+ *	fakedm ls | halt
+ *	fakedm disk n ok|dead
+ *	fakedm disk n bad|refuse first count	cannot be read or written, or
+ *						only not be written
+ *
+ * With -DCLIENT this is the other end, for iocheck: "fake:name" is a volume.
+ * The socket between them is in the environment, as FAKEDM.
+ *
+ * What a mirror has to do, and what it cannot know:
+ *
+ *   - Until all was copied once, only the first leg is good for everything, so
+ *     without it nothing can be acknowledged.
+ *   - A leg that has missed a write can be given up only if that is on the log
+ *     before the write is acknowledged.  With the log in memory the first leg is
+ *     taken for good after a restart, so it cannot be given up at all.
+ *   - If the legs may differ, all reads come from the first one that works, and
+ *     so does the copy that makes them equal again.
+ *   - A log that fails stops nothing, but from then on nothing can be recorded,
+ *     so no leg can be given up either.  It is tried again in the end.
+ *   - As long as the first leg is the one that will count, nobody must see what
+ *     only the others have, or it would be gone later.
+ */
+
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+
+#include <err.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define SECTOR		512
+#define MAXDATA		(256 * SECTOR)		/* of one request */
+
+struct request {
+	uint32_t op;		/* 'c'ommand, 'o'pen, 'r'ead or 'w'rite */
+	uint32_t len;		/* bytes that follow, or that are wanted */
+	uint64_t at;		/* sector */
+	char name[32];		/* of the volume */
+};
+
+struct reply {
+	int32_t error;
+	uint32_t len;		/* bytes that follow */
+};
+
+static bool
+send_all(int s, const void *data, size_t len)
+{
+	const char *p = data;
+	ssize_t n;
+
+	for (; len > 0; p += n, len -= (size_t)n)
+		if ((n = send(s, p, len, MSG_NOSIGNAL)) <= 0)
+			return false;
+	return true;
+}
+
+static bool
+receive_all(int s, void *data, size_t len)
+{
+	char *p = data;
+	ssize_t n;
+
+	for (; len > 0; p += n, len -= (size_t)n)
+		if ((n = recv(s, p, len, 0)) <= 0)
+			return false;
+	return true;
+}
+
+static struct sockaddr_un
+address(void)
+{
+	struct sockaddr_un a = { .sun_family = AF_UNIX };
+	const char *path = getenv("FAKEDM");
+
+	if (path == NULL || strlen(path) >= sizeof(a.sun_path))
+		errx(2, "FAKEDM has to be the name of a socket");
+	strcpy(a.sun_path, path);
+	return a;
+}
+
+static int
+server(void)
+{
+	const struct sockaddr_un a = address();
+	const int s = socket(AF_UNIX, SOCK_STREAM, 0);
+
+	if (s == -1 || connect(s, (const void *)&a, sizeof(a)) == -1)
+		err(1, "%s", a.sun_path);
+	return s;
+}
+
+#ifdef CLIENT
+
+int fake_open(const char *, int, ...);
+ssize_t fake_pread(int, void *, size_t, off_t);
+ssize_t fake_pwrite(int, const void *, size_t, off_t);
+
+static char volume[32];
+static int volume_fd = -1;
+static __thread int sock = -1;
+
+int
+fake_open(const char *path, int flags, ...)
+{
+	va_list ap;
+	int mode = 0;
+
+	if (strncmp(path, "fake:", 5) != 0) {
+		va_start(ap, flags);
+		if ((flags & O_CREAT) != 0)
+			mode = va_arg(ap, int);
+		va_end(ap);
+		return open(path, flags, mode);
+	}
+	snprintf(volume, sizeof(volume), "%s", path + 5);
+	return volume_fd = open("/dev/null", O_RDWR);
+}
+
+/* Each thread has a connection of its own.  Without the server there is no point. */
+static ssize_t
+ask(uint32_t op, const void *out, void *in, size_t len, off_t at)
+{
+	struct request q = { .op = op, .len = (uint32_t)len,
+	    .at = (uint64_t)at / SECTOR };
+	struct reply a;
+
+	snprintf(q.name, sizeof(q.name), "%s", volume);
+	if (!send_all(sock, &q, sizeof(q)) ||
+	    (out != NULL && !send_all(sock, out, len)) ||
+	    !receive_all(sock, &a, sizeof(a)) ||
+	    (a.len > 0 && (in == NULL || a.len > len ||
+	    !receive_all(sock, in, a.len)))) {
+		fprintf(stderr, "fakedm: the server has gone\n");
+		exit(1);
+	}
+	if (a.error != 0) {
+		errno = a.error;
+		return -1;
+	}
+	return in != NULL ? (ssize_t)a.len : (ssize_t)len;
+}
+
+static bool
+connected(void)
+{
+
+	const int error = errno;
+
+	if (sock == -1) {
+		sock = server();
+		if (ask('o', NULL, NULL, 0, 0) == -1) {
+			close(sock);
+			sock = -1;
+			errno = ENXIO;
+			return false;
+		}
+	}
+	errno = error;
+	return true;
+}
+
+ssize_t
+fake_pread(int fd, void *buf, size_t len, off_t at)
+{
+
+	if (fd != volume_fd)
+		return pread(fd, buf, len, at);
+	return connected() ? ask('r', NULL, buf, len, at) : -1;
+}
+
+ssize_t
+fake_pwrite(int fd, const void *buf, size_t len, off_t at)
+{
+
+	if (fd != volume_fd)
+		return pwrite(fd, buf, len, at);
+	return connected() ? ask('w', buf, NULL, len, at) : -1;
+}
+
+#else /* !CLIENT */
+
+#define MAXDISKS	8
+#define MAXLEGS		8
+#define MAXVOLUMES	8
+#define MAXTARGETS	4
+#define PACE		(4 << 11)		/* sectors to copy between two breaks */
+#define LOG_MAGIC	0x474f4c454b4146ULL
+#define LOG_REGIONS	4096			/* byte where the regions start */
+
+struct disk {
+	int fd;
+	uint64_t sectors;
+	bool dead;
+	uint64_t bad, nbad;			/* neither reads nor writes */
+	uint64_t refuse, nrefuse;		/* no writes */
+};
+
+struct target {
+	uint64_t start, length;
+	bool mirror;
+	unsigned int nlegs;
+	unsigned int disk[MAXLEGS];
+	uint64_t at[MAXLEGS];
+	int log;				/* its disk, or -1 */
+	uint64_t region;			/* sectors */
+	bool nosync;
+};
+
+struct table {
+	unsigned int n;
+	struct target t[MAXTARGETS];
+	char text[1024];
+};
+
+struct log_header {
+	uint64_t magic, nregions, region, failed, complete;
+};
+
+struct mirror {
+	struct volume *v;
+	const struct target *t;
+	uint64_t nregions, nsame;
+	uint8_t *same;			/* the legs are, but for writes under way */
+	uint8_t *writers;
+	uint8_t *hopeless;		/* cannot be copied */
+	uint64_t copying;		/* region + 1, or 0 */
+	unsigned int failed;		/* legs that have missed something */
+	bool complete;			/* all was the same once */
+	bool log_failed, stop;
+	pthread_t copier;
+};
+
+struct volume {
+	bool used, suspended, twice, has_next;
+	char name[32];
+	struct table now, next;
+	struct mirror *m[MAXTARGETS];
+	unsigned int open, inflight;
+};
+
+/* Everything but the disks is protected by "lock"; "change" is for any change. */
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t change = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t disk_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct disk disk[MAXDISKS];
+static unsigned int ndisks;
+static struct volume vol[MAXVOLUMES];
+static const char *mistake = "";
+
+#define WRONG(what)	(strcmp(mistake, what) == 0)
+
+static void
+say(const char *fmt, ...)
+{
+	va_list ap;
+
+	if (WRONG("silent"))
+		return;
+	va_start(ap, fmt);
+	vprintf(fmt, ap);
+	va_end(ap);
+	fflush(stdout);
+}
+
+static uint64_t
+smaller(uint64_t a, uint64_t b)
+{
+
+	return a < b ? a : b;
+}
+
+/*
+ * Disks.
+ */
+
+static bool
+touches(uint64_t at, uint64_t n, uint64_t from, uint64_t count)
+{
+
+	return at < from + count && at + n > from;
+}
+
+static bool
+moved(int fd, bool write, void *data, uint64_t at, uint64_t n)
+{
+	const size_t len = n * SECTOR;
+	const off_t where = (off_t)(at * SECTOR);
+
+	return (write ? pwrite(fd, data, len, where) :
+	    pread(fd, data, len, where)) == (ssize_t)len;
+}
+
+/* Of a request that touches a bad sector, the rest is done all the same. */
+static int
+disk_io(unsigned int n, bool write, uint8_t *data, uint64_t at, uint64_t count)
+{
+	struct disk d;
+	uint64_t i;
+	int error = 0;
+
+	pthread_mutex_lock(&disk_lock);
+	d = disk[n];
+	pthread_mutex_unlock(&disk_lock);
+
+	if (WRONG("cut32"))
+		at &= 0xffffffff;
+	if (d.dead || at + count > d.sectors)
+		return EIO;
+	if (!touches(at, count, d.bad, d.nbad) &&
+	    !(write && touches(at, count, d.refuse, d.nrefuse)))
+		return moved(d.fd, write, data, at, count) ? 0 : EIO;
+	for (i = 0; i < count; i++)
+		if (touches(at + i, 1, d.bad, d.nbad) ||
+		    (write && touches(at + i, 1, d.refuse, d.nrefuse)) ||
+		    !moved(d.fd, write, data + i * SECTOR, at + i, 1))
+			error = EIO;
+	return error;
+}
+
+/* The power may fail here. */
+static void
+nap(void)
+{
+
+	if (arc4random_uniform(4) == 0)
+		usleep(1000);
+}
+
+/*
+ * The log of a mirror: a header, and a byte for each region, 1 if the legs are
+ * the same there.  With the lock held.
+ */
+
+static bool
+log_write(struct mirror *m, const void *data, size_t len, uint64_t at)
+{
+	bool ok;
+
+	if (m->t->log < 0)
+		return true;
+	pthread_mutex_lock(&disk_lock);
+	ok = !disk[m->t->log].dead &&
+	    pwrite(disk[m->t->log].fd, data, len, (off_t)at) == (ssize_t)len;
+	pthread_mutex_unlock(&disk_lock);
+	if (!ok && !m->log_failed) {
+		say("dm mirror: log device 0:%d failed\n", m->t->log);
+		m->log_failed = true;
+	}
+	return ok;
+}
+
+static bool
+log_header(struct mirror *m)
+{
+	const struct log_header h = { LOG_MAGIC, m->nregions, m->t->region,
+	    WRONG("forgets_failed") ? 0 : m->failed, m->complete };
+
+	return log_write(m, &h, sizeof(h), 0);
+}
+
+static void
+log_region(struct mirror *m, uint64_t region, uint8_t same)
+{
+
+	if (!m->log_failed && !(WRONG("short_log") && region >= 4096))
+		log_write(m, &same, 1, LOG_REGIONS + region);
+}
+
+static bool
+log_all(struct mirror *m)
+{
+
+	return log_write(m, m->same, WRONG("short_log") ? smaller(m->nregions,
+	    4096) : m->nregions, LOG_REGIONS) && log_header(m);
+}
+
+static void
+log_read(struct mirror *m)
+{
+	struct log_header h;
+	uint64_t i;
+	const int fd = m->t->log < 0 ? -1 : disk[m->t->log].fd;
+
+	if (fd == -1 && WRONG("core_is_clean")) {
+		memset(m->same, 1, m->nregions);
+		m->complete = true;
+	} else if (fd == -1 || WRONG("ignores_log") || disk[m->t->log].dead ||
+	    pread(fd, &h, sizeof(h), 0) != sizeof(h) || h.magic != LOG_MAGIC ||
+	    h.nregions != m->nregions || h.region != m->t->region ||
+	    pread(fd, m->same, m->nregions, LOG_REGIONS) !=
+	    (ssize_t)m->nregions) {
+		memset(m->same, m->t->nosync, m->nregions);
+		m->complete = m->t->nosync;
+		log_all(m);
+	} else {
+		m->failed = (unsigned int)h.failed;
+		m->complete = h.complete != 0;
+		if (WRONG("trusts_half_a_copy"))
+			memset(m->same, 1, m->nregions);
+	}
+	for (i = 0; i < m->nregions; i++)
+		m->nsame += m->same[i];
+}
+
+/*
+ * Mirrors.
+ */
+
+static unsigned int
+all_legs(const struct mirror *m)
+{
+
+	return (1U << m->t->nlegs) - 1;
+}
+
+/*
+ * These legs have missed what others have got.  Can they be given up?  With the
+ * lock held.
+ */
+static bool
+give_up(struct mirror *m, unsigned int legs)
+{
+	unsigned int i;
+
+	if ((legs & 1) != 0 && (!m->complete || m->t->log < 0) &&
+	    !WRONG("acks_without_source"))
+		return false;
+	if (m->t->log >= 0) {
+		m->failed |= legs;
+		if ((m->log_failed || !log_header(m)) &&
+		    !WRONG("not_recorded")) {
+			m->failed &= ~legs;
+			return false;
+		}
+	}
+	m->failed |= legs;
+	for (i = 0; i < m->t->nlegs; i++)
+		if ((legs & 1U << i) != 0)
+			say("dm mirror: 0:%u failed\n", m->t->disk[i]);
+	return true;
+}
+
+static void
+not_same(struct mirror *m, uint64_t region)
+{
+
+	if (m->same[region]) {
+		m->same[region] = 0;
+		m->nsame--;
+	}
+}
+
+static int
+mirror_write(struct mirror *m, uint8_t *data, uint64_t at, uint64_t n)
+{
+	const struct target *t = m->t;
+	const uint64_t first = at / t->region, last = (at + n - 1) / t->region;
+	unsigned int i, tried, good = 0;
+	uint64_t r;
+	bool spoiled = false;
+	int error = 0;
+
+	if (WRONG("half_request") && first != last)
+		n = (first + 1) * t->region - at;
+	pthread_mutex_lock(&lock);
+	while (m->copying > first && m->copying <= last + 1 &&
+	    !WRONG("copy_race"))
+		pthread_cond_wait(&change, &lock);
+	for (r = first; r <= last; r++)
+		if (m->writers[r]++ == 0 && m->same[r] && !WRONG("log_late") &&
+		    !(WRONG("logs_first_only") && r != first))
+			log_region(m, r, 0);
+	tried = all_legs(m) & ~m->failed;
+	if ((WRONG("one_leg") && m->complete) ||
+	    (WRONG("one_leg_without_log") && m->log_failed))
+		tried = 1;
+	if (WRONG("needs_log") && m->log_failed)
+		tried = 0;
+	pthread_mutex_unlock(&lock);
+
+	for (i = 0; i < t->nlegs; i++) {
+		if ((tried & 1U << i) == 0)
+			continue;
+		if (disk_io(t->disk[i], true, data, t->at[i] + at, n) == 0)
+			good |= 1U << i;
+		else
+			say("dm mirror: write error on 0:%u\n", t->disk[i]);
+		nap();
+	}
+
+	pthread_mutex_lock(&lock);
+	if (WRONG("hides_write_errors") && good != 0)
+		good = tried;
+	tried &= ~m->failed;
+	good &= ~m->failed;
+	if (good == 0) {
+		error = EIO;
+		if (WRONG("gives_up_all"))
+			give_up(m, tried);
+		else
+			spoiled = true;
+	} else if (good != tried) {
+		if (!give_up(m, tried & ~good)) {
+			error = EIO;
+			spoiled = true;
+		} else if (WRONG("tells_user"))
+			error = EIO;
+	}
+	for (r = first; r <= last; r++) {
+		if (WRONG("log_late") && m->same[r])
+			log_region(m, r, 0);
+		if (spoiled)
+			not_same(m, r);
+		if ((--m->writers[r] == 0 || WRONG("cleans_early")) &&
+		    m->same[r] && !WRONG("never_cleans"))
+			log_region(m, r, 1);
+	}
+	pthread_cond_broadcast(&change);
+	pthread_mutex_unlock(&lock);
+	return error;
+}
+
+/*
+ * Read a part of one region.  "whole" is the leg that all of it came from, or
+ * -1 if some sectors had to be taken from another one.
+ */
+static int
+region_read(struct mirror *m, uint64_t region, uint8_t *data, uint64_t at,
+    uint64_t n, int *whole)
+{
+	const struct target *t = m->t;
+	unsigned int legs, i, first = 0;
+	uint64_t s;
+
+	pthread_mutex_lock(&lock);
+	legs = all_legs(m) & ~m->failed;
+	if (!m->same[region] && !WRONG("mixed_reads") && (!m->complete ||
+	    m->t->log < 0 || m->log_failed || WRONG("only_first")))
+		legs &= 1;
+	else if (m->same[region] || WRONG("mixed_reads"))
+		first = arc4random_uniform(t->nlegs);
+	pthread_mutex_unlock(&lock);
+
+	if (legs == 0)
+		return EIO;
+	while ((legs & 1U << first) == 0)
+		first = (first + 1) % t->nlegs;
+	*whole = (int)first;
+	if (disk_io(t->disk[first], false, data, t->at[first] + at, n) == 0)
+		return 0;
+	say("dm mirror: read error on 0:%u\n", t->disk[first]);
+	if (WRONG("no_second_try"))
+		return EIO;
+	if (WRONG("hides_errors"))
+		return 0;
+	*whole = -1;
+	for (s = 0; s < n; s++) {
+		for (i = 0; i < t->nlegs; i++) {
+			const unsigned int leg = (first + i) % t->nlegs;
+
+			if ((legs & 1U << leg) != 0 && disk_io(t->disk[leg],
+			    false, data + s * SECTOR, t->at[leg] + at + s, 1) ==
+			    0)
+				break;
+		}
+		if (i == t->nlegs)
+			return EIO;
+	}
+	return 0;
+}
+
+static int
+mirror_read(struct mirror *m, uint8_t *data, uint64_t at, uint64_t n)
+{
+	uint64_t region, count;
+	int error, whole;
+
+	for (; n > 0; n -= count, at += count, data += count * SECTOR) {
+		region = at / m->t->region;
+		count = smaller(n, (region + 1) * m->t->region - at);
+		error = region_read(m, region, data, at, count, &whole);
+		if (error != 0)
+			return error;
+	}
+	return 0;
+}
+
+/* Returns the legs that could not be written, or -1 if it cannot be read. */
+static int
+copy_region(struct mirror *m, uint64_t region, uint8_t *data)
+{
+	const struct target *t = m->t;
+	const uint64_t at = region * t->region;
+	uint64_t n = smaller(t->region, t->length - at);
+	unsigned int i, legs;
+	int bad = 0, whole;
+
+	if (WRONG("skips_last") && region == m->nregions - 1)
+		return 0;
+	if (region_read(m, region, data, at, n, &whole) != 0)
+		return -1;
+	if (WRONG("copy_race"))
+		usleep(20000);
+	if (WRONG("past_end"))
+		n = t->region;
+	pthread_mutex_lock(&lock);
+	legs = all_legs(m) & ~m->failed;
+	pthread_mutex_unlock(&lock);
+	for (i = 0; i < (WRONG("two_only") ? 2 : t->nlegs); i++)
+		if ((legs & 1U << i) != 0 && (int)i != whole &&
+		    disk_io(t->disk[i], true, data, t->at[i] + at, n) != 0)
+			bad |= 1 << i;
+	return WRONG("hides_write_errors") ? 0 : bad;
+}
+
+/* The next region to copy, from "from" on, or m->nregions if there is none. */
+static uint64_t
+to_copy(const struct mirror *m, uint64_t from)
+{
+	const unsigned int legs = all_legs(m) & ~m->failed;
+	uint64_t i, r;
+
+	if ((legs & (legs - 1)) == 0 || m->nsame == m->nregions)
+		return m->nregions;
+	for (i = 0; i < m->nregions; i++) {
+		r = (from + i) % m->nregions;
+		if (!m->same[r] && !m->hopeless[r] &&
+		    (m->writers[r] == 0 || WRONG("copy_race")))
+			return r;
+	}
+	return m->nregions;
+}
+
+static void *
+copier(void *arg)
+{
+	struct mirror *m = arg;
+	uint8_t *data = malloc(m->t->region * SECTOR);
+	uint64_t r = 0, since = 0;
+	int bad;
+
+	pthread_mutex_lock(&lock);
+	while (!m->stop) {
+		if ((m->v->suspended && !WRONG("copies_suspended")) ||
+		    (r = to_copy(m, r)) == m->nregions) {
+			r = 0;
+			pthread_cond_wait(&change, &lock);
+			continue;
+		}
+		m->copying = r + 1;
+		m->v->inflight += !WRONG("copies_suspended");
+		pthread_mutex_unlock(&lock);
+		bad = copy_region(m, r, data);
+		if (WRONG("bad_copy_passes") && bad == -1)
+			bad = 0;
+		pthread_mutex_lock(&lock);
+		if (bad == -1) {
+			say("dm mirror: read error on 0:%u, copy stopped\n",
+			    m->t->disk[0]);
+			m->hopeless[r] = 1;
+		} else if (bad != 0 && !give_up(m, (unsigned int)bad))
+			m->hopeless[r] = 1;
+		else if (!m->same[r]) {
+			m->same[r] = 1;
+			m->nsame++;
+			if (m->writers[r] == 0)
+				log_region(m, r, 1);
+			if (m->nsame == m->nregions && !m->complete &&
+			    m->failed == 0) {
+				m->complete = true;
+				log_header(m);
+			}
+		}
+		m->copying = 0;
+		m->v->inflight -= !WRONG("copies_suspended");
+		pthread_cond_broadcast(&change);
+		if ((since += m->t->region) >= PACE) {
+			since = 0;
+			pthread_mutex_unlock(&lock);
+			usleep(10000);
+			pthread_mutex_lock(&lock);
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	free(data);
+	return NULL;
+}
+
+/* With the lock held, and no request under way.  So is mirror_end. */
+static struct mirror *
+mirror_begin(struct volume *v, const struct target *t)
+{
+	struct mirror *m = calloc(1, sizeof(*m));
+
+	m->v = v;
+	m->t = t;
+	m->nregions = (t->length + t->region - 1) / t->region;
+	m->same = calloc(1, m->nregions);
+	m->writers = calloc(1, m->nregions);
+	m->hopeless = calloc(1, m->nregions);
+	log_read(m);
+	if (pthread_create(&m->copier, NULL, copier, m) != 0)
+		errx(1, "no thread");
+	return m;
+}
+
+static void
+mirror_end(struct mirror *m)
+{
+
+	m->stop = true;
+	pthread_cond_broadcast(&change);
+	pthread_mutex_unlock(&lock);
+	pthread_join(m->copier, NULL);
+	pthread_mutex_lock(&lock);
+	if (m->log_failed && !WRONG("not_recorded"))
+		log_all(m);
+	free(m->same);
+	free(m->writers);
+	free(m->hopeless);
+	free(m);
+}
+
+/*
+ * Volumes.  All but volume_io are called with the lock held.
+ */
+
+static int
+volume_io(struct volume *v, bool write, uint8_t *data, uint64_t at, uint64_t n)
+{
+	const struct table before = v->now;
+	const struct table *table = &v->now;
+	uint64_t count;
+	unsigned int i;
+	int error = 0;
+	bool waited = false;
+
+	pthread_mutex_lock(&lock);
+	while ((v->suspended && !WRONG("suspend_leaks")) ||
+	    (waited && WRONG("never_wakes"))) {
+		pthread_cond_wait(&change, &lock);
+		waited = true;
+	}
+	v->inflight++;
+	pthread_mutex_unlock(&lock);
+
+	if (WRONG("drops_waiting") && waited && write)
+		n = 0;
+	if (WRONG("old_table") && waited)
+		table = &before;
+	for (; n > 0 && error == 0; n -= count, at += count,
+	    data += count * SECTOR) {
+		const struct target *t = table->t;
+
+		for (i = 0; i < table->n && at >= t->start + t->length; i++)
+			t++;
+		if (i == table->n) {
+			error = EIO;
+			break;
+		}
+		count = smaller(n, t->start + t->length - at);
+		if (!t->mirror)
+			error = disk_io(t->disk[0], write, data, t->at[0] + at -
+			    (WRONG("adds_start") ? 0 : t->start), count);
+		else if (write)
+			error = mirror_write(v->m[i], data, at - t->start,
+			    count);
+		else
+			error = mirror_read(v->m[i], data, at - t->start, count);
+	}
+
+	pthread_mutex_lock(&lock);
+	v->inflight--;
+	pthread_cond_broadcast(&change);
+	pthread_mutex_unlock(&lock);
+	return error;
+}
+
+static void
+volume_suspend(struct volume *v)
+{
+
+	v->twice = v->suspended && WRONG("counts_suspends");
+	v->suspended = true;
+	while (v->inflight > 0 && !WRONG("suspend_leaks"))
+		pthread_cond_wait(&change, &lock);
+}
+
+static void
+volume_table_end(struct volume *v)
+{
+	unsigned int i;
+
+	for (i = 0; i < v->now.n; i++)
+		if (v->m[i] != NULL) {
+			mirror_end(v->m[i]);
+			v->m[i] = NULL;
+		}
+}
+
+static void
+volume_resume(struct volume *v)
+{
+	const bool copied = WRONG("forgets_the_copy") && v->m[0] != NULL;
+	unsigned int i;
+
+	if (v->twice) {
+		v->twice = false;
+		return;
+	}
+	if (v->has_next) {
+		if (!v->suspended)
+			volume_suspend(v);
+		volume_table_end(v);
+		v->now = v->next;
+		v->has_next = false;
+		for (i = 0; i < v->now.n; i++)
+			if (v->now.t[i].mirror) {
+				if (copied)
+					v->now.t[i].nosync = true;
+				v->m[i] = mirror_begin(v, &v->now.t[i]);
+			}
+	}
+	v->suspended = false;
+	pthread_cond_broadcast(&change);
+}
+
+static struct volume *
+volume_find(const char *name)
+{
+	unsigned int i;
+
+	for (i = 0; i < MAXVOLUMES; i++)
+		if (vol[i].used && strcmp(vol[i].name, name) == 0)
+			return &vol[i];
+	return NULL;
+}
+
+/*
+ * Tables.
+ */
+
+static char *
+word(char **text)
+{
+	char *w;
+
+	while ((w = strsep(text, " \t")) != NULL && *w == '\0')
+		continue;
+	return w;
+}
+
+static bool
+number(char **text, uint64_t *n)
+{
+	const char *w = word(text);
+	char *end;
+
+	if (w == NULL || *w < '0' || *w > '9')
+		return false;
+	*n = strtoull(w, &end, 10);
+	return *end == '\0';
+}
+
+static bool
+device(char **text, unsigned int *n)
+{
+	const char *w = word(text);
+
+	if (w == NULL || strncmp(w, "0:", 2) != 0 || w[2] < '0' ||
+	    w[2] >= '0' + (char)ndisks || w[3] != '\0') {
+		*n = 0;
+		return WRONG("no_checks");
+	}
+	*n = (unsigned int)(w[2] - '0');
+	return true;
+}
+
+static bool
+parse_mirror(char **text, struct target *t)
+{
+	const char *w = word(text);
+	uint64_t n, legs;
+	unsigned int d;
+
+	if (w == NULL || !number(text, &n))
+		return false;
+	t->log = -1;
+	if (strcmp(w, "disk") == 0) {
+		if (!device(text, &d) || n-- < 1)
+			return false;
+		t->log = (int)d;
+	} else if (strcmp(w, "core") != 0)
+		return false;
+	if (!number(text, &t->region) || t->region < 8 ||
+	    (t->region & (t->region - 1)) != 0 || n < 1 || n > 2)
+		return false;
+	if (n == 2 && ((w = word(text)) == NULL ||
+	    !(t->nosync = strcmp(w, "nosync") == 0)))
+		return false;
+	if (!number(text, &legs) || legs < 2 || legs > MAXLEGS)
+		return false;
+	t->nlegs = (unsigned int)legs;
+	return true;
+}
+
+static bool
+parse_line(char *text, struct target *t)
+{
+	const char *w;
+	unsigned int i;
+
+	memset(t, 0, sizeof(*t));
+	if (!number(&text, &t->start) || !number(&text, &t->length) ||
+	    t->length == 0 || (w = word(&text)) == NULL)
+		return false;
+	t->mirror = strcmp(w, "mirror") == 0;
+	t->nlegs = 1;
+	if (t->mirror ? !parse_mirror(&text, t) : strcmp(w, "linear") != 0)
+		return false;
+	for (i = 0; i < t->nlegs; i++)
+		if (!device(&text, &t->disk[i]) || !number(&text, &t->at[i]) ||
+		    (t->at[i] + t->length > disk[t->disk[i]].sectors &&
+		    !WRONG("no_checks")))
+			return false;
+	return word(&text) == NULL;
+}
+
+static bool
+parse_table(const char *text, struct table *table)
+{
+	char copy[sizeof(table->text)], *rest = copy, *line;
+	uint64_t end = 0;
+
+	memset(table, 0, sizeof(*table));
+	if (strlen(text) >= sizeof(copy))
+		return false;
+	strcpy(table->text, text);
+	strcpy(copy, text);
+	while ((line = strsep(&rest, "\n")) != NULL) {
+		if (*line == '\0')
+			continue;
+		if (table->n == MAXTARGETS ||
+		    !parse_line(line, &table->t[table->n]) ||
+		    table->t[table->n].start != end)
+			return false;
+		end += table->t[table->n++].length;
+	}
+	return table->n > 0;
+}
+
+/*
+ * Commands.  They leave what they have to say in "out", and return an error.
+ */
+
+static void
+status_line(const struct volume *v, unsigned int n, char *out, size_t size)
+{
+	const struct target *t = &v->now.t[n];
+	const struct mirror *m = v->m[n];
+	uint64_t copied;
+	unsigned int i;
+	size_t len;
+
+	if (m == NULL) {
+		snprintf(out, size, "%" PRIu64 " %" PRIu64 " linear \n",
+		    t->start, t->length);
+		return;
+	}
+	copied = m->nsame;
+	if (WRONG("early_complete") && copied * 10 >= m->nregions)
+		copied = m->nregions;
+	len = (size_t)snprintf(out, size, "%" PRIu64 " %" PRIu64 " mirror %u",
+	    t->start, t->length, t->nlegs);
+	for (i = 0; i < t->nlegs; i++)
+		len += (size_t)snprintf(out + len, size - len, " 0:%u",
+		    t->disk[i]);
+	len += (size_t)snprintf(out + len, size - len, " %" PRIu64 "/%" PRIu64
+	    " 1 ", copied, m->nregions);
+	for (i = 0; i < t->nlegs; i++)
+		out[len++] = (m->failed & 1U << i) != 0 &&
+		    !WRONG("claims_health") ? 'D' : 'A';
+	if (t->log < 0)
+		snprintf(out + len, size - len, " 1 core\n");
+	else
+		snprintf(out + len, size - len, " 3 disk 0:%d %c\n", t->log,
+		    m->log_failed ? 'D' : 'A');
+}
+
+static int
+disk_command(char *args)
+{
+	uint64_t n, first = 0, count = 0;
+	const char *what;
+	struct disk *d;
+	int error = 0;
+
+	if (!number(&args, &n) || n >= ndisks || (what = word(&args)) == NULL)
+		return EINVAL;
+	d = &disk[n];
+	pthread_mutex_lock(&disk_lock);
+	if (strcmp(what, "ok") == 0) {
+		d->dead = false;
+		d->nbad = d->nrefuse = 0;
+	} else if (strcmp(what, "dead") == 0)
+		d->dead = true;
+	else if (!number(&args, &first) || !number(&args, &count))
+		error = EINVAL;
+	else if (strcmp(what, "bad") == 0) {
+		d->bad = first;
+		d->nbad = count;
+	} else if (strcmp(what, "refuse") == 0) {
+		d->refuse = first;
+		d->nrefuse = count;
+	} else
+		error = EINVAL;
+	pthread_mutex_unlock(&disk_lock);
+	return error;
+}
+
+static int
+volume_create(const char *name, const char *text)
+{
+	struct volume *v;
+	unsigned int i;
+
+	if (volume_find(name) != NULL)
+		return EEXIST;
+	for (i = 0; i < MAXVOLUMES && vol[i].used; i++)
+		continue;
+	if (i == MAXVOLUMES)
+		return ENOSPC;
+	v = &vol[i];
+	memset(v, 0, sizeof(*v));
+	if (!parse_table(text, &v->next))
+		return EINVAL;
+	snprintf(v->name, sizeof(v->name), "%s", name);
+	v->used = v->has_next = true;
+	volume_resume(v);
+	return 0;
+}
+
+static int
+volume_load(struct volume *v, const char *text)
+{
+	struct table table;
+
+	if (!parse_table(text, &table)) {
+		if (WRONG("refused_empties")) {
+			memset(&v->next, 0, sizeof(v->next));
+			v->has_next = true;
+		}
+		return EINVAL;
+	}
+	v->next = table;
+	v->has_next = true;
+	return 0;
+}
+
+/* A program that has just ended may still be on its way out. */
+static int
+volume_remove(struct volume *v)
+{
+	struct timespec until;
+
+	clock_gettime(CLOCK_REALTIME, &until);
+	until.tv_sec++;
+	while (v->open > 0 && pthread_cond_timedwait(&change, &lock,
+	    &until) == 0)
+		continue;
+	if (v->open > 0 && !WRONG("removes_in_use"))
+		return EBUSY;
+	volume_suspend(v);
+	volume_table_end(v);
+	v->used = false;
+	v->suspended = false;
+	pthread_cond_broadcast(&change);
+	return 0;
+}
+
+static int
+command(char *args, char *out, size_t size)
+{
+	char *rest = args, *what, *name;
+	struct volume *v;
+	unsigned int i;
+	size_t len;
+
+	what = strsep(&rest, "\n");
+	*out = '\0';
+	if (strcmp(what, "ls") == 0) {
+		for (i = 0; i < MAXVOLUMES; i++)
+			if (vol[i].used) {
+				len = strlen(out);
+				snprintf(out + len, size - len, "%s\t(0, %u)\n",
+				    vol[i].name, i);
+			}
+		if (*out == '\0')
+			snprintf(out, size, "No devices found\n");
+		return 0;
+	}
+	if (rest == NULL)
+		return EINVAL;
+	if (strcmp(what, "disk") == 0)
+		return disk_command(rest);
+	name = strsep(&rest, "\n");
+	if (strcmp(what, "create") == 0)
+		return volume_create(name, rest);
+	if ((v = volume_find(name)) == NULL ||
+	    (WRONG("no_answer") && v->suspended && strcmp(what, "status") == 0))
+		return ENXIO;
+	if (strcmp(what, "load") == 0)
+		return volume_load(v, rest);
+	if (strcmp(what, "suspend") == 0)
+		volume_suspend(v);
+	else if (strcmp(what, "resume") == 0)
+		volume_resume(v);
+	else if (strcmp(what, "remove") == 0)
+		return volume_remove(v);
+	else if (strcmp(what, "table") == 0)
+		snprintf(out, size, "%s", v->now.text);
+	else if (strcmp(what, "status") == 0) {
+		for (i = 0; i < v->now.n; i++) {
+			len = strlen(out);
+			status_line(v, i, out + len, size - len);
+		}
+	} else if (strcmp(what, "info") == 0)
+		snprintf(out, size, "L%c%cw\n", v->has_next ? 'I' : '-',
+		    v->suspended ? 's' : '-');
+	else
+		return EINVAL;
+	return 0;
+}
+
+/*
+ * The server.
+ */
+
+static void *
+serve(void *arg)
+{
+	const int s = (int)(intptr_t)arg;
+	uint8_t *data = malloc(MAXDATA + 1);
+	struct volume *v = NULL;
+	struct request q;
+	struct reply a;
+	char out[4096];
+
+	while (receive_all(s, &q, sizeof(q)) && q.len <= MAXDATA &&
+	    ((q.op != 'w' && q.op != 'c') || receive_all(s, data, q.len))) {
+		a.error = 0;
+		a.len = 0;
+		switch (q.op) {
+		case 'c':
+			data[q.len] = '\0';
+			if (strcmp((char *)data, "halt") == 0) {
+				send_all(s, &a, sizeof(a));
+				exit(0);
+			}
+			pthread_mutex_lock(&lock);
+			a.error = command((char *)data, out, sizeof(out));
+			pthread_mutex_unlock(&lock);
+			a.len = a.error != 0 ? 0 : (uint32_t)strlen(out);
+			break;
+		case 'o':
+			pthread_mutex_lock(&lock);
+			if (v == NULL && (v = volume_find(q.name)) != NULL)
+				v->open++;
+			pthread_mutex_unlock(&lock);
+			a.error = v == NULL ? ENXIO : 0;
+			break;
+		default:
+			a.error = v == NULL ? EBADF : volume_io(v,
+			    q.op == 'w', data, q.at, q.len / SECTOR);
+			a.len = q.op == 'w' || a.error != 0 ? 0 : q.len;
+			break;
+		}
+		if (!send_all(s, &a, sizeof(a)) || (a.len > 0 &&
+		    !send_all(s, q.op == 'c' ? (void *)out : data, a.len)))
+			break;
+	}
+	pthread_mutex_lock(&lock);
+	if (v != NULL)
+		v->open--;
+	pthread_cond_broadcast(&change);
+	pthread_mutex_unlock(&lock);
+	close(s);
+	free(data);
+	return NULL;
+}
+
+static void
+run_server(int argc, char **argv)
+{
+	const struct sockaddr_un a = address();
+	const int s = socket(AF_UNIX, SOCK_STREAM, 0);
+	struct stat st;
+	pthread_t thread;
+	int c;
+
+	if (argc > 2 && strcmp(argv[0], "-m") == 0) {
+		mistake = argv[1];
+		argc -= 2;
+		argv += 2;
+	}
+	if (argc < 1 || argc > MAXDISKS)
+		errx(2, "wrong number of disks");
+	for (; ndisks < (unsigned int)argc; ndisks++) {
+		if ((disk[ndisks].fd = open(argv[ndisks], O_RDWR)) == -1 ||
+		    fstat(disk[ndisks].fd, &st) == -1)
+			err(2, "%s", argv[ndisks]);
+		disk[ndisks].sectors = (uint64_t)st.st_size / SECTOR;
+	}
+	if (s == -1 || bind(s, (const void *)&a, sizeof(a)) == -1 ||
+	    listen(s, 64) == -1)
+		err(2, "%s", a.sun_path);
+	signal(SIGPIPE, SIG_IGN);
+	while ((c = accept(s, NULL, NULL)) != -1)
+		if (pthread_create(&thread, NULL, serve,
+		    (void *)(intptr_t)c) != 0 || pthread_detach(thread) != 0)
+			errx(2, "no thread");
+	err(2, "accept");
+}
+
+/* Put a command into words that the server understands. */
+static size_t
+compose(int argc, char **argv, char *text, size_t size)
+{
+	const char *what = argv[1], *name = argv[argc - 1];
+	size_t len, n;
+	FILE *f;
+	int i;
+
+	if (strcmp(what, "disk") == 0) {
+		len = (size_t)snprintf(text, size, "disk\n");
+		for (i = 2; i < argc; i++)
+			len += (size_t)snprintf(text + len, size - len, "%s ",
+			    argv[i]);
+		return len;
+	}
+	if (argc == 2)
+		return (size_t)snprintf(text, size, "%s", what);
+	if (strcmp(what, "create") != 0 && strcmp(what, "load") != 0)
+		return (size_t)snprintf(text, size, "%s\n%s\n", what, name);
+	if (argc != 4 || (f = fopen(argv[3], "r")) == NULL)
+		errx(1, "%s needs a name and a file", what);
+	len = (size_t)snprintf(text, size, "%s\n%s\n", what, argv[2]);
+	while ((n = fread(text + len, 1, size - len, f)) > 0)
+		len += n;
+	fclose(f);
+	return len;
+}
+
+int
+main(int argc, char **argv)
+{
+	static char text[8192];
+	struct request q = { .op = 'c' };
+	struct reply a;
+	int s;
+
+	if (argc < 2)
+		errx(2, "wrong use, see the comment in fakedm.c");
+	if (strcmp(argv[1], "server") == 0)
+		run_server(argc - 2, argv + 2);
+	q.len = (uint32_t)compose(argc, argv, text, sizeof(text) - 1);
+	s = server();
+	if (!send_all(s, &q, sizeof(q)) || !send_all(s, text, q.len) ||
+	    !receive_all(s, &a, sizeof(a)) || a.len >= sizeof(text) ||
+	    !receive_all(s, text, a.len))
+		errx(1, "the server has gone");
+	if (a.error != 0)
+		errx(1, "%s: %s", argv[1], strerror(a.error));
+	text[a.len] = '\0';
+	fputs(text, stdout);
+	return 0;
+}
+
+#endif /* !CLIENT */
