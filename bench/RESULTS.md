@@ -52,15 +52,17 @@ Synchronous 4K writes: 1223 IOPS with 1 thread, 2393 with 8.
 
 | Where | 1 thread | 32 threads |
 | --- | --- | --- |
-| Start of the SSD, probably mostly never written | 3049 | 18954 |
+| Start of the SSD (22% zero blocks) | 3049 | 18954 |
 | The volume behind sd1, real data | 868 | 1236 |
 | Inside the VM, sd1 | 1010 | 1832 |
 
 With the VM load running, `iostat` on the hypervisor showed a queue of 30
 requests at the SSD and 17 ms per read.  The SSD itself is slow at reading
 data spread over it; virtualization and NetBSD are not the limit.  The drive
-has no DRAM, which explains this.  The region had been written at random by
-the earlier tests, so this is close to its worst case.
+has no DRAM, the likely reason.  Rewriting the 20 GiB sequentially changed
+little: 843 to 1039 reads per second with 1 thread, 1775 to 1974 with 32.  Why
+the start of the SSD, which also holds data (16% zero blocks on the volume),
+reads 15 times faster is not explained.
 
 The SSD is healthy (1% of its endurance used, no media or link CRC errors).
 It reports 90 unexpected power losses.
