@@ -38,8 +38,10 @@ Synchronous 4K writes: 1223 IOPS with 1 thread, 2393 with 8.
 
 - Large reads stop at about 111 MB/s whatever the pattern.  The disk is not
   reached over a network: the hypervisor keeps it on a consumer SATA SSD
-  shared with the other virtual machines.  What imposes the limit is not
-  known yet.
+  shared with the other virtual machines, whose link came up at 1.5 Gbit/s
+  (both SSDs do 6 Gbit/s; they hang from the onboard AHCI ports).  A direct
+  read on the host gives 138 MB/s.  This does not explain the small random
+  reads or the write figures.
 - Writes do not gain from more threads with 64K or 1M blocks; past 8 threads
   they lose throughput and latency reaches seconds.
 - Random 4K reads stop at about 1800 per second.
