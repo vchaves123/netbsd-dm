@@ -40,7 +40,8 @@ Synchronous 4K writes: 1223 IOPS with 1 thread, 2393 with 8.
   reached over a network: the hypervisor keeps it on a consumer SATA SSD
   shared with the other virtual machines.  What imposes the limit is not
   known yet.
+- Writes do not gain from more threads with 64K or 1M blocks; past 8 threads
   they lose throughput and latency reaches seconds.
 - Random 4K reads stop at about 1800 per second.
-- Reads may be served from the storage server's cache, the 20 GiB span being
+- Reads may be served from a cache below the VM, the 20 GiB span being
   small.  Whether `--fsync` reaches the disk on a raw device was not checked.
