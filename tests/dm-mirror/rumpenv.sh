@@ -136,9 +136,10 @@ power_on()
 		i=$((i + 1))
 	done
 	rm -f "$SOCK"
-	# In the foreground (-s), so that a panic message can be seen.
-	start server rump_server -s -lrumpvfs -lrumpdev -lrumpdev_disk \
-	    "-l$RUMPLIB" $keys "$RUMP_SERVER"
+	# In the foreground (-s), so that a panic message can be seen, and with
+	# its messages by the line, or they are lost when the power fails.
+	start server env STDBUF1=L rump_server -s -lrumpvfs -lrumpdev \
+	    -lrumpdev_disk "-l$RUMPLIB" $keys "$RUMP_SERVER"
 	wait_for 30 "the rump server" _server_answers
 }
 

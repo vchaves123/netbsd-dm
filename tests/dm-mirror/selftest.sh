@@ -1522,14 +1522,14 @@ rejects()
 }
 
 runs "all tests" "pass  t_suspend\.rump  *2 cases, 32 checks, [01] min" \
-    "0 PASS: all 23 tests"
-expect "they were all run" "$(sort -u "$W/order" | wc -l | tr -d ' ')" 23
+    "0 PASS: all 24 tests"
+expect "they were all run" "$(sort -u "$W/order" | wc -l | tr -d ' ')" 24
 expect "the tests of the tests" "$(grep -c '^PASS [sm]' "$W/out")" 2
-runs "the same again" "pass  t_suspend\.rump .*" "0 PASS: all 23 tests"
+runs "the same again" "pass  t_suspend\.rump .*" "0 PASS: all 24 tests"
 expect "the tests of the tests, again" "$(grep '^selftest' "$W/out")" \
     "selftest and mutants: passed before, with the same tests"
 echo '# changed' >>"$W/lib/check.sh"
-runs "other tests" "pass  t_suspend\.rump .*" "0 PASS: all 23 tests"
+runs "other tests" "pass  t_suspend\.rump .*" "0 PASS: all 24 tests"
 expect "the tests of the tests, after a change" \
     "$(grep -c '^PASS [sm]' "$W/out")" 2
 expect "what was tested" "$(cut -d ' ' -f 3 "$W/work/run/sources" |
@@ -1538,9 +1538,9 @@ sys/modules/dm/Makefile sys/rump/dev/lib/libdm/b.h "
 runs "only one" "pass  t_plain .*" "3 PARTIAL: only 1 tests were run, .*" \
     t_plain
 runs "all of them, three times" "pass  t_suspend\.rump .*" \
-    "0 PASS: all 23 tests 3 times" -r 3
+    "0 PASS: all 24 tests 3 times" -r 3
 expect "each was run three times" \
-    "$(sort "$W/order" | uniq -c | awk '$1 == 3' | wc -l | tr -d ' ')" 23
+    "$(sort "$W/order" | uniq -c | awk '$1 == 3' | wc -l | tr -d ' ')" 24
 expect "a log for each round" "$(ls "$W"/work/run/t_plain.[123].log | wc -l |
     tr -d ' ')" 3
 runs "no rounds" "" "1 FAIL: not a number of rounds: '0'" -r 0 t_plain

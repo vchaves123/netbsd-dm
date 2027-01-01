@@ -24,20 +24,18 @@
  *
  * What a mirror has to do, and what it cannot know:
  *
- *   - Until all was copied once, only the first leg is good for everything, so
- *     without it nothing can be acknowledged.
- *   - A leg that has missed a write can be given up only if that is on the log
- *     before the write is acknowledged.  With the log in memory the first leg is
- *     taken for good after a restart, so it cannot be given up at all.
- *   - If the legs may differ, all reads come from the first one that works, and
- *     so does the copy that makes them equal again.
- *   - A log that fails stops nothing, but from then on nothing can be recorded,
- *     so no leg can be given up either.  It is tried again in the end.
- *   - As long as the first leg is the one that will count, nobody must see what
- *     only the others have, or it would be gone later.
- *   - With "block_on_error", a write that cannot be marked as the log has
- *     failed is held.  A suspend hands it back, and it is done again, all of
- *     it, on the table that is used by then.
+ *   - The log cannot say which legs have failed, so after the next load of the
+ *     table the first leg counts: it is the source of the copy, and of all
+ *     reads where the legs may differ.
+ *   - With "block_on_error" a write is acknowledged only when all legs have it.
+ *     If one fails, writes are held until there is another table, and so is a
+ *     write that cannot be marked as the log has failed.  A suspend hands it
+ *     back, and it is done again, all of it, on the table that is used by then.
+ *   - Without the word a write that the first leg did not take fails.
+ *   - Nobody must see what only a leg other than the first one has, if it could
+ *     be gone later: such a read is held with the word.
+ *   - Marks are kept while a leg has failed, and then nothing is copied with the
+ *     word.
  */
 
 #include <sys/types.h>
@@ -219,8 +217,6 @@ fake_pwrite(int fd, const void *buf, size_t len, off_t at)
 #define LOG_MAGIC	0x4d695272		/* of LVM2 */
 #define LOG_VERSION	2
 #define LOG_BITS	(WRONG("own_place") ? 2048 : 1024)	/* byte */
-#define RECORD_MAGIC	0x474f4c454b4146ULL
-#define RECORD_SIZE	4096			/* at the end of the disk */
 #define HELD		(-1)			/* not an errno */
 
 struct disk {
@@ -256,15 +252,6 @@ struct log_header {
 	uint64_t nregions;
 };
 
-/*
- * The log of LVM2 has no place for this.  In the end it will be lvm that takes a
- * leg that has failed out of the mirror; here a note on the same disk, far away
- * from the log, stands for that.
- */
-struct record {
-	uint64_t magic, failed, complete;
-};
-
 struct mirror {
 	struct volume *v;
 	const struct target *t;
@@ -272,8 +259,9 @@ struct mirror {
 	uint8_t *same;			/* the legs are, but for writes under way */
 	uint8_t *writers;
 	uint8_t *hopeless;		/* cannot be copied */
+	uint8_t *torn;			/* the legs may differ */
 	uint64_t copying;		/* region + 1, or 0 */
-	unsigned int failed;		/* legs that have missed something */
+	unsigned int failed;		/* legs that have failed */
 	bool complete;			/* all was the same once */
 	bool copy_stopped;		/* for an error */
 	bool log_failed, stop;
@@ -281,7 +269,6 @@ struct mirror {
 	bool unreadable;		/* it was dead when loaded */
 	uint8_t *bits;			/* as they are on the log */
 	size_t nbits;			/* bytes */
-	bool recording;			/* "failed" is not on the log yet */
 	pthread_t copier;
 };
 
@@ -456,33 +443,6 @@ log_write(struct mirror *m, const void *data, size_t len, uint64_t at)
 	return ok;
 }
 
-/*
- * If the disk stalls, only this waits for it, and not the marks: here every write
- * makes one, so that nothing would get as far as to need the header.
- */
-static bool
-log_header(struct mirror *m)
-{
-	bool stalled;
-
-	for (;;) {
-		pthread_mutex_lock(&disk_lock);
-		stalled = m->t->log >= 0 && disk[m->t->log].stalled;
-		pthread_mutex_unlock(&disk_lock);
-		if (!stalled)
-			break;
-		m->recording = true;
-		pthread_cond_wait(&change, &lock);
-	}
-	m->recording = false;
-
-	const struct record r = { RECORD_MAGIC,
-	    WRONG("forgets_failed") ? 0 : m->failed, m->complete };
-
-	return m->t->log < 0 || log_write(m, &r, sizeof(r),
-	    disk[m->t->log].sectors * SECTOR - RECORD_SIZE);
-}
-
 static void
 set_bit(struct mirror *m, uint64_t region, uint8_t same)
 {
@@ -533,14 +493,13 @@ log_all(struct mirror *m)
 	    512) : m->nbits, LOG_BITS) &&
 	    (!WRONG("clears_rest") ||
 	    log_write(m, zeros, sizeof(zeros), sizeof(h))) &&
-	    log_header(m) && log_write(m, &h, sizeof(h), 0);
+	    log_write(m, &h, sizeof(h), 0);
 }
 
 static void
 log_read(struct mirror *m)
 {
 	struct log_header h;
-	struct record r;
 	uint64_t i;
 	const int fd = m->t->log < 0 ? -1 : disk[m->t->log].fd;
 
@@ -568,13 +527,7 @@ log_read(struct mirror *m)
 			    get_bit(m, i);
 		if (WRONG("trusts_half_a_copy"))
 			memset(m->same, 1, m->nregions);
-		if (pread(fd, &r, sizeof(r), (off_t)(disk[m->t->log].sectors *
-		    SECTOR - RECORD_SIZE)) == sizeof(r) &&
-		    r.magic == RECORD_MAGIC) {
-			m->failed = (unsigned int)r.failed;
-			m->complete = r.complete != 0;
-		} else
-			m->complete = memchr(m->same, 0, m->nregions) == NULL;
+		m->complete = memchr(m->same, 0, m->nregions) == NULL;
 		if (!WRONG("trusts_half_a_copy"))
 			log_all(m);
 	}
@@ -593,40 +546,48 @@ all_legs(const struct mirror *m)
 	return (1U << m->t->nlegs) - 1;
 }
 
-/*
- * These legs have missed what others have got.  Can they be given up?  With the
- * lock held.
- */
-static bool
-give_up(struct mirror *m, unsigned int legs)
+/* These legs have failed.  With the lock held. */
+static void
+fail_legs(struct mirror *m, unsigned int legs)
 {
 	const unsigned int news = legs & ~m->failed;
 	unsigned int i;
 
-	if (WRONG("event_too_early") && news != 0) {
+	if (news == 0)
+		return;
+	if (WRONG("event_too_early")) {
 		event(m->v);
 		pthread_mutex_unlock(&lock);
 		usleep(500000);
 		pthread_mutex_lock(&lock);
 	}
-	if ((legs & 1) != 0 && (!m->complete || m->t->log < 0) &&
-	    !WRONG("acks_without_source"))
-		return false;
-	if (m->t->log >= 0) {
-		m->failed |= legs;
-		if ((m->log_failed || !log_header(m)) &&
-		    !WRONG("not_recorded")) {
-			m->failed &= ~legs;
-			return false;
-		}
-	}
-	m->failed |= legs;
+	m->failed |= news;
 	for (i = 0; i < m->t->nlegs; i++)
-		if ((legs & 1U << i) != 0)
+		if ((news & 1U << i) != 0)
 			say("dm mirror: 0:%u failed\n", m->t->disk[i]);
-	if (news != 0 && !WRONG("event_too_early"))
+	if (!WRONG("event_too_early"))
 		event(m->v);
-	return true;
+}
+
+/* Which of these legs, if they miss a write, make it wait? */
+static unsigned int
+waited_for(unsigned int legs)
+{
+
+	if (WRONG("holds_first_only"))
+		return legs & 1;
+	if (WRONG("holds_second_only"))
+		return legs & ~1U;
+	return legs;
+}
+
+/* Are writes held until there is another table, as a leg has failed? */
+static bool
+blocking(const struct mirror *m)
+{
+
+	return m->t->block && !WRONG("acks_on_one_leg") &&
+	    waited_for(m->failed) != 0;
 }
 
 static void
@@ -645,9 +606,9 @@ mirror_write(struct mirror *m, uint8_t *data, uint64_t at, uint64_t n,
 {
 	const struct target *t = m->t;
 	const uint64_t first = at / t->region, last = (at + n - 1) / t->region;
-	unsigned int i, tried, good = 0;
+	unsigned int i, tried, bad, good = 0;
 	uint64_t r;
-	bool spoiled = false, new_mark = false;
+	bool spoiled = false, new_mark = false, held = false;
 	int error = 0;
 
 	if (WRONG("half_request") && first != last)
@@ -656,6 +617,11 @@ mirror_write(struct mirror *m, uint8_t *data, uint64_t at, uint64_t n,
 	while (m->copying > first && m->copying <= last + 1 &&
 	    !WRONG("copy_race"))
 		pthread_cond_wait(&change, &lock);
+	if (blocking(m)) {
+		*seen = m->v->handbacks;
+		pthread_mutex_unlock(&lock);
+		return WRONG("fails_without_need") ? EIO : HELD;
+	}
 	for (r = first; r <= last; r++) {
 		if (m->writers[r] == 0 && (m->same[r] || m->unreadable))
 			new_mark = true;
@@ -663,8 +629,17 @@ mirror_write(struct mirror *m, uint8_t *data, uint64_t at, uint64_t n,
 		    !(WRONG("logs_first_only") && r != first))
 			log_region(m, r, 0);
 	}
+	if (m->log_failed && (WRONG("needs_log") ||
+	    WRONG("drops_without_log"))) {
+		for (r = first; r <= last; r++)
+			m->writers[r]--;
+		pthread_cond_broadcast(&change);
+		pthread_mutex_unlock(&lock);
+		return WRONG("needs_log") ? EIO : 0;
+	}
 	if (m->log_failed && new_mark &&
-	    (t->block || WRONG("holds_unasked")) &&
+	    ((t->block && !WRONG("acks_on_one_leg")) ||
+	    WRONG("holds_unasked")) &&
 	    !(WRONG("leaks_held") && returned)) {
 		for (r = first; r <= last; r++)
 			m->writers[r]--;
@@ -683,10 +658,9 @@ mirror_write(struct mirror *m, uint8_t *data, uint64_t at, uint64_t n,
 		return EIO;
 	}
 	tried = all_legs(m) & ~m->failed;
-	if ((WRONG("one_leg") && m->complete) ||
-	    (WRONG("one_leg_without_log") && m->log_failed))
+	if (WRONG("one_leg") && m->complete)
 		tried = 1;
-	if ((WRONG("needs_log") && m->log_failed) || m->log_unknown)
+	if (m->log_unknown)
 		tried = 0;
 	pthread_mutex_unlock(&lock);
 
@@ -703,35 +677,40 @@ mirror_write(struct mirror *m, uint8_t *data, uint64_t at, uint64_t n,
 	pthread_mutex_lock(&lock);
 	if (WRONG("hides_write_errors") && good != 0)
 		good = tried;
-	tried &= ~m->failed;
-	good &= ~m->failed;
-	if (good == 0) {
-		error = EIO;
-		if (WRONG("gives_up_all"))
-			give_up(m, tried);
-		else
-			spoiled = true;
-	} else if (good != tried) {
-		if (!give_up(m, tried & ~good)) {
+	bad = tried & ~good;
+	if (t->block) {
+		fail_legs(m, bad);
+		if (waited_for(all_legs(m) & ~good) != 0 &&
+		    !(WRONG("acks_on_one_leg") && good != 0)) {
+			for (r = first; r <= last; r++)
+				m->torn[r] = 1;
+			if (WRONG("fails_without_need"))
+				error = EIO;
+			else
+				held = true;
+		}
+	} else {
+		if (((bad & 1) != 0 && !WRONG("acks_first_dead")) ||
+		    good == 0) {
 			error = EIO;
 			spoiled = true;
-		} else if (WRONG("tells_user"))
-			error = EIO;
+		}
+		fail_legs(m, WRONG("acks_first_dead") ? bad : bad & ~1U);
 	}
-	while (m->recording && !WRONG("acks_unrecorded"))
-		pthread_cond_wait(&change, &lock);
 	for (r = first; r <= last; r++) {
 		if (WRONG("log_late") && m->same[r])
 			log_region(m, r, 0);
 		if (spoiled)
 			not_same(m, r);
 		if ((--m->writers[r] == 0 || WRONG("cleans_early")) &&
-		    m->same[r] && !WRONG("never_cleans"))
+		    m->same[r] && m->failed == 0 && !WRONG("never_cleans"))
 			log_region(m, r, 1);
 	}
+	if (held)
+		*seen = m->v->handbacks;
 	pthread_cond_broadcast(&change);
 	pthread_mutex_unlock(&lock);
-	return error;
+	return held ? HELD : error;
 }
 
 /*
@@ -740,7 +719,7 @@ mirror_write(struct mirror *m, uint8_t *data, uint64_t at, uint64_t n,
  */
 static int
 region_read(struct mirror *m, uint64_t region, uint8_t *data, uint64_t at,
-    uint64_t n, int *whole)
+    uint64_t n, int *whole, bool unsure)
 {
 	const struct target *t = m->t;
 	unsigned int legs, i, first = 0;
@@ -748,8 +727,7 @@ region_read(struct mirror *m, uint64_t region, uint8_t *data, uint64_t at,
 
 	pthread_mutex_lock(&lock);
 	legs = all_legs(m) & ~m->failed;
-	if (!m->same[region] && !WRONG("mixed_reads") && (!m->complete ||
-	    m->t->log < 0 || m->log_failed || WRONG("only_first")))
+	if (unsure || (!m->same[region] && !WRONG("mixed_reads")))
 		legs &= 1;
 	else if (m->same[region] || WRONG("mixed_reads"))
 		first = arc4random_uniform(t->nlegs);
@@ -787,21 +765,33 @@ static int
 mirror_read(struct mirror *m, uint8_t *data, uint64_t at, uint64_t n,
     unsigned int *seen)
 {
+	const uint64_t first = at / m->t->region;
+	const uint64_t last = (at + n - 1) / m->t->region;
 	uint64_t region, count;
 	int error, whole;
-	bool hold;
+	bool hold, unsure = false;
 
 	pthread_mutex_lock(&lock);
 	hold = WRONG("holds_reads") && m->t->block && m->log_failed;
+	if (m->t->block && !WRONG("reads_torn"))
+		for (region = first; region <= last; region++)
+			if (m->torn[region] || ((m->failed & 1) != 0 &&
+			    m->writers[region] != 0))
+				unsure = true;
+	if (unsure && (m->failed & 1) != 0)
+		hold = true;
 	*seen = m->v->handbacks;
 	pthread_mutex_unlock(&lock);
 	if (hold)
-		return HELD;
+		return unsure && WRONG("torn_read_fails") ? EIO : HELD;
 
 	for (; n > 0; n -= count, at += count, data += count * SECTOR) {
 		region = at / m->t->region;
 		count = smaller(n, (region + 1) * m->t->region - at);
-		error = region_read(m, region, data, at, count, &whole);
+		error = region_read(m, region, data, at, count, &whole,
+		    unsure);
+		if (error != 0 && unsure && !WRONG("torn_read_fails"))
+			return HELD;
 		if (error != 0)
 			return error;
 	}
@@ -820,7 +810,7 @@ copy_region(struct mirror *m, uint64_t region, uint8_t *data)
 
 	if (WRONG("skips_last") && region == m->nregions - 1)
 		return 0;
-	if (region_read(m, region, data, at, n, &whole) != 0)
+	if (region_read(m, region, data, at, n, &whole, false) != 0)
 		return -1;
 	if (WRONG("copy_race"))
 		usleep(20000);
@@ -840,11 +830,15 @@ copy_region(struct mirror *m, uint64_t region, uint8_t *data)
 static uint64_t
 to_copy(const struct mirror *m, uint64_t from)
 {
-	const unsigned int legs = all_legs(m) & ~m->failed;
+	unsigned int legs = all_legs(m) & ~m->failed;
 	uint64_t i, r;
 
-	if ((legs & (legs - 1)) == 0 || m->nsame == m->nregions ||
-	    m->log_unknown)
+	if (WRONG("copies_while_held"))
+		legs = all_legs(m);
+	else if (m->t->block && m->failed != 0)
+		return m->nregions;
+	if ((legs & (legs - 1)) == 0 || (legs & 1) == 0 ||
+	    m->nsame == m->nregions || m->log_unknown)
 		return m->nregions;
 	for (i = 0; i < m->nregions; i++) {
 		r = (from + i) % m->nregions;
@@ -887,18 +881,18 @@ copier(void *arg)
 				if (!WRONG("silent_stop"))
 					event(m->v);
 			}
-		} else if (bad != 0 && !give_up(m, (unsigned int)bad))
-			m->hopeless[r] = 1;
-		else if (!m->same[r]) {
-			m->same[r] = 1;
-			m->nsame++;
-			if (m->writers[r] == 0)
-				log_region(m, r, 1);
-			if (m->nsame == m->nregions && !m->complete &&
-			    m->failed == 0) {
-				m->complete = true;
-				log_header(m);
-				event(m->v);
+		} else {
+			fail_legs(m, (unsigned int)bad);
+			if (!m->same[r] && (!m->t->block || m->failed == 0 ||
+			    WRONG("copies_while_held"))) {
+				m->same[r] = 1;
+				m->nsame++;
+				if (m->writers[r] == 0 && m->failed == 0)
+					log_region(m, r, 1);
+				if (m->nsame == m->nregions && !m->complete) {
+					m->complete = true;
+					event(m->v);
+				}
 			}
 		}
 		m->copying = 0;
@@ -930,6 +924,7 @@ mirror_begin(struct volume *v, const struct target *t)
 	m->bits = calloc(1, m->nbits);
 	m->writers = calloc(1, m->nregions);
 	m->hopeless = calloc(1, m->nregions);
+	m->torn = calloc(1, m->nregions);
 	log_read(m);
 	if (pthread_create(&m->copier, NULL, copier, m) != 0)
 		errx(1, "no thread");
@@ -945,8 +940,7 @@ mirror_end(struct mirror *m)
 	pthread_mutex_unlock(&lock);
 	pthread_join(m->copier, NULL);
 	pthread_mutex_lock(&lock);
-	if (m->log_failed && !m->log_unknown && !WRONG("not_recorded"))
-		log_all(m);
+	free(m->torn);
 	free(m->same);
 	free(m->bits);
 	free(m->writers);
@@ -1288,6 +1282,11 @@ status_line(const struct volume *v, unsigned int n, char *out, size_t size)
 	copied = m->nsame;
 	if (WRONG("early_complete") && copied * 10 >= m->nregions)
 		copied = m->nregions;
+	if (WRONG("looks_complete") && m->failed != 0)
+		copied = m->nregions;
+	if (m->failed != 0 && copied == m->nregions &&
+	    (!t->block || WRONG("looks_incomplete")))
+		copied--;
 	len = (size_t)snprintf(out, size, "%" PRIu64 " %" PRIu64 " mirror %u",
 	    t->start, t->length, t->nlegs);
 	for (i = 0; i < t->nlegs; i++)

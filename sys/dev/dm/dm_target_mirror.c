@@ -41,8 +41,14 @@ __KERNEL_RCSID(0, "$NetBSD$");
  *       [block_on_error] <#legs> <device> <offset> ...
  *       [<#features> <feature> ...]
  *
- * With "block_on_error", a write that cannot be marked because the log device
- * has failed is held, not failed, until the table changes.
+ * With "block_on_error", a write is acknowledged only when all legs of the
+ * table have it.  If a leg fails, whichever it is, writes are held until there
+ * is another table, and so is a write that cannot be marked because the log
+ * device has failed.  So each of the other legs has all that was acknowledged
+ * once the first copy was complete, and until then the first leg, which is the
+ * one that counts when the table is loaded again, has missed nothing either.
+ * A read of a region where the legs may differ then comes from the first leg,
+ * or is held: what only another leg has could be gone later.
  *
  * With the "core" log the state is kept in memory only, and the first leg is
  * copied again whenever the table is loaded.  With the "disk" log a bitmap
@@ -56,9 +62,17 @@ __KERNEL_RCSID(0, "$NetBSD$");
  * clear if it is marked.  Numbers are little endian.  What is between the
  * header and the bits is not ours and stays as it is.
  *
- * There is no place in it for the legs that failed.  XXX Until somebody takes
- * such a leg out of the table, it is taken for good when the table is loaded
- * again.
+ * There is no place in it for the legs that failed, so the first leg always
+ * counts: it is the source of the copy when the table is loaded again.  A log
+ * without "block_on_error" has the same rule, with an error instead of waiting:
+ * a write that the first leg did not take fails.
+ *
+ * Known limits:
+ * - A cache flush is an ioctl and cannot be held: with a dead leg it returns
+ *   the error of that leg.
+ * - If a read fails on the first leg, which otherwise works, in a region with
+ *   a write in flight that then fails on that leg too, and the power fails,
+ *   the read may have given what is gone afterwards.
  */
 
 #include <sys/types.h>
@@ -120,7 +134,8 @@ struct mirror_write {
 	unsigned int pending;		/* legs not done yet */
 	unsigned int good;		/* bitmap of legs written */
 	bool ok;
-	bool source_error;		/* the first leg refused it */
+	bool source_error;		/* the first leg refused it, and the
+					 *   table does not say block_on_error */
 	struct mirror_part part[MIRROR_MAX_LEGS];
 };
 
@@ -160,15 +175,16 @@ struct mirror_config {
 	uint64_t copy_last;		/*   empty if first > last */
 	uint32_t *busy;			/* writes in flight per region */
 	uint8_t *recent;		/* bitmap: written lately */
+	uint8_t *torn;			/* bitmap: the legs may differ */
 	uint8_t *image;			/* of the log device */
-	size_t bitmap_size;		/* of insync and recent */
+	size_t bitmap_size;		/* of insync, recent and torn */
 	size_t image_size;		/* of image */
 
 	/* Queues for the worker. */
 	struct bufq_state *held;	/* writes to the region being copied */
 	struct bufq_state *unmarked;	/* writes to regions not marked yet */
 	TAILQ_HEAD(, mirror_read) retry;
-	struct bufq_state *blocked;	/* writes that cannot be marked */
+	struct bufq_state *blocked;	/* requests that are held */
 
 	bool loaded;			/* the log was read */
 	bool running;			/* the worker exists */
@@ -176,6 +192,7 @@ struct mirror_config {
 };
 
 static void mirror_write_start(struct mirror_config *, struct buf *);
+static void mirror_block(struct mirror_config *, struct buf *);
 static uint8_t *mirror_log_bits(uint8_t *);
 
 static bool
@@ -304,38 +321,46 @@ mirror_fail_leg(struct mirror_config *mc, unsigned int leg)
 }
 
 /*
- * The leg that has the data of the regions which are not equal, or -1.
- * Until the legs were made equal once, that is the first one only.
+ * The leg that has the data of the regions which are not equal, or -1.  That
+ * is the first one only: the log cannot say that it has missed anything, so it
+ * is the source again when the table is loaded the next time.
  */
 static int
 mirror_source(struct mirror_config *mc)
 {
-	unsigned int i;
 
 	KASSERT(mutex_owned(&mc->mtx));
 
-	for (i = 0; i < mc->nlegs; i++) {
-		if ((mc->failed & (1U << i)) == 0)
-			return i;
-		if (!mc->initialized)
-			break;
-	}
+	return (mc->failed & 1) == 0 ? 0 : -1;
+}
 
-	return -1;
+/* Are writes held until there is another table, as a leg has failed? */
+static bool
+mirror_blocking(struct mirror_config *mc)
+{
+
+	KASSERT(mutex_owned(&mc->mtx));
+
+	return mc->block && mc->failed != 0;
 }
 
 /*
- * Must every write reach the first leg?  It is the source of the copy until
- * the legs were made equal once and, with nothing recorded by a core log,
- * again after every load of the table.  Dropping it on a write error would
- * lose the regions not copied yet, and the writes acknowledged meanwhile when
- * the table is loaded again or a move is aborted.
+ * May what a leg other than the first one has in these regions be gone later?
+ * The legs may differ where a write was not taken by all of them, and where one
+ * is in flight while the first leg has failed.
  */
 static bool
-mirror_needs_first(const struct mirror_config *mc)
+mirror_range_unsure(struct mirror_config *mc, uint64_t first, uint64_t last)
 {
 
-	return mc->log == NULL || !mc->initialized;
+	KASSERT(mutex_owned(&mc->mtx));
+
+	for (; first <= last; first++)
+		if (bit_get(mc->torn, first) ||
+		    ((mc->failed & 1) != 0 && mc->busy[first] != 0))
+			return true;
+
+	return false;
 }
 
 static bool
@@ -393,7 +418,10 @@ mirror_clone(struct mirror_config *mc, struct buf *bp, unsigned int leg)
 
 static void mirror_read_done(struct buf *);
 
-/* Issue a read on a leg not tried yet, or complete it with an error. */
+/*
+ * Issue a read on a leg not tried yet, or complete it with an error.  Where
+ * only the first leg may be used and it cannot be, the read is held.
+ */
 static void
 mirror_read_issue(struct mirror_read *mr)
 {
@@ -406,7 +434,15 @@ mirror_read_issue(struct mirror_read *mr)
 	mirror_range(mc, bp, &first, &last);
 
 	mutex_enter(&mc->mtx);
-	if (mirror_range_insync(mc, first, last)) {
+	if (mc->block && mirror_range_unsure(mc, first, last)) {
+		if (((mc->failed | mr->tried) & 1) != 0) {
+			mutex_exit(&mc->mtx);
+			kmem_intr_free(mr, sizeof(*mr));
+			mirror_block(mc, bp);
+			return;
+		}
+		leg = 0;
+	} else if (mirror_range_insync(mc, first, last)) {
 		for (i = 0; i < mc->nlegs; i++)
 			if (((mc->failed | mr->tried) & (1U << i)) == 0) {
 				leg = i;
@@ -476,23 +512,33 @@ static void
 mirror_write_finish(struct mirror_write *mw)
 {
 	struct mirror_config *mc = mw->mc;
+	struct buf *bp = mw->bp;
 	uint64_t region;
+	bool hold = false;
 	int source;
 
 	mutex_enter(&mc->mtx);
 	/*
-	 * Where the legs are not equal yet only the source counts, elsewhere
-	 * any good copy will do.
+	 * With "block_on_error" all legs of the table have to have it.
+	 * Without, where the legs are not equal yet only the source counts,
+	 * elsewhere any good copy will do.
 	 */
-	if (mw->source_error) {
+	if (mc->block) {
+		mw->ok = true;
+		if (mw->good != (1U << mc->nlegs) - 1) {
+			hold = true;
+			for (region = mw->first; region <= mw->last; region++)
+				bit_put(mc->torn, region);
+		}
+	} else if (mw->source_error) {
 		/*
-		 * The other legs may have it: copy the regions again.  Not
-		 * once all is copied with a core log: if the first leg is
-		 * dead, the regions could then not be read any more.
+		 * The other legs may have it: copy the regions again, from
+		 * the first leg, which is what will be there after the next
+		 * load of the table.  If that leg is dead, they cannot be read
+		 * until it is back.
 		 */
 		mw->ok = false;
-		for (region = mw->first; region <= mw->last &&
-		    (mc->log != NULL || !mc->initialized); region++) {
+		for (region = mw->first; region <= mw->last; region++) {
 			if (!bit_get(mc->insync, region))
 				continue;
 			bit_clear(mc->insync, region);
@@ -510,6 +556,12 @@ mirror_write_finish(struct mirror_write *mw)
 	cv_broadcast(&mc->cv);
 	mutex_exit(&mc->mtx);
 
+	/* Only now: the request is not ours any more once it is given away. */
+	if (hold) {
+		kmem_intr_free(mw, sizeof(*mw));
+		mirror_block(mc, bp);
+		return;
+	}
 	mirror_write_complete(mw);
 }
 
@@ -525,7 +577,7 @@ mirror_write_done(struct buf *bp)
 	mutex_enter(&mc->mtx);
 	if (bp->b_error == 0 && bp->b_resid == 0)
 		mw->good |= 1U << leg;
-	else if (leg == 0 && mirror_needs_first(mc)) {
+	else if (leg == 0 && !mc->block) {
 		printf("dm mirror: write error on %s\n",
 		    mc->leg[leg].pdev->udev_name);
 		mw->source_error = true;
@@ -541,7 +593,8 @@ mirror_write_done(struct buf *bp)
 
 /*
  * Send a write to all good legs, or queue it: while its region is being
- * copied, or until the region is marked on the log.
+ * copied, or until the region is marked on the log.  While writes are held,
+ * nothing is issued.
  */
 static void
 mirror_write_start(struct mirror_config *mc, struct buf *bp)
@@ -563,6 +616,12 @@ mirror_write_start(struct mirror_config *mc, struct buf *bp)
 	mw->source_error = false;
 
 	mutex_enter(&mc->mtx);
+	if (mirror_blocking(mc)) {
+		mutex_exit(&mc->mtx);
+		kmem_intr_free(mw, sizeof(*mw));
+		mirror_block(mc, bp);
+		return;
+	}
 	if (mc->copy_first <= last && mc->copy_last >= first) {
 		bufq_put(mc->held, bp);
 		goto queued;
@@ -661,8 +720,8 @@ mirror_log_write(struct mirror_config *mc, const uint8_t *image,
 }
 
 /*
- * Hold a write that must not be done as things are, or, while nothing is to be
- * held, give it back to be done again.
+ * Hold a request that must not be done as things are, or, while nothing is to
+ * be held, give it back to be done again.  The caller does not touch it after.
  */
 static void
 mirror_block(struct mirror_config *mc, struct buf *bp)
@@ -887,7 +946,7 @@ mirror_can_copy(struct mirror_config *mc)
 {
 	unsigned int i, good = 0;
 
-	if (mc->copy_error || mc->nsynced == mc->nregions)
+	if (mc->copy_error || mc->nsynced == mc->nregions || mirror_blocking(mc))
 		return false;
 	for (i = 0; i < mc->nlegs; i++)
 		if ((mc->failed & (1U << i)) == 0)
@@ -929,6 +988,11 @@ mirror_copy_next(struct mirror_config *mc, void *data)
 	for (region = first; region <= last; region++)
 		while (mc->busy[region] != 0)
 			cv_wait(&mc->cv, &mc->mtx);
+	/* A write that was waited for may have failed a leg. */
+	if (mirror_blocking(mc))
+		goto release;
+	/* Without the word the first leg is never marked as failed. */
+	KASSERT((mc->failed & 1) == 0);
 	source = mirror_source(mc);
 	failed = mc->failed;
 	mutex_exit(&mc->mtx);
@@ -966,7 +1030,8 @@ mirror_copy_next(struct mirror_config *mc, void *data)
 	}
 
 	mutex_enter(&mc->mtx);
-	if (error == 0) {
+	/* If a leg failed meanwhile, it may not have this run. */
+	if (error == 0 && !mirror_blocking(mc)) {
 		for (region = first; region <= last; region++)
 			bit_put(mc->insync, region);
 		mc->nsynced += last - first + 1;
@@ -975,6 +1040,7 @@ mirror_copy_next(struct mirror_config *mc, void *data)
 			dm_dev_event(mc->dm_dev);
 		}
 	}
+release:
 	mc->copy_first = MIRROR_NO_REGION;
 	mc->copy_last = 0;
 	while ((bp = bufq_get(mc->held)) != NULL) {
@@ -1114,6 +1180,7 @@ dm_target_mirror_init(dm_table_entry_t *table_en, int argc, char **argv)
 	mc->bitmap_size = howmany(mc->nregions, NBBY);
 	mc->insync = kmem_zalloc(mc->bitmap_size, KM_SLEEP);
 	mc->recent = kmem_zalloc(mc->bitmap_size, KM_SLEEP);
+	mc->torn = kmem_zalloc(mc->bitmap_size, KM_SLEEP);
 	mc->busy = kmem_zalloc(mc->nregions * sizeof(*mc->busy), KM_SLEEP);
 	if (nosync) {
 		memset(mc->insync, 0xff, mc->bitmap_size);
@@ -1163,6 +1230,18 @@ dm_target_mirror_init(dm_table_entry_t *table_en, int argc, char **argv)
 /*
  * Status line:
  *   <#legs> <device> ... <synced>/<regions> 1 <health> <#> <log> [<dev> <h>]
+ *
+ * With "block_on_error" and two legs the state tells what may be taken out
+ * while writes are held:
+ *
+ *	regions	health	meaning
+ *	N/N	DA, AD	the other leg has everything
+ *	N/N	DD	no leg may go; the table has to be loaded again when
+ *			the disks are back
+ *	k/N	AD	only the second leg may go
+ *	k/N	DA	nothing may go: the second leg is not complete
+ *
+ * Without the word a degraded mirror never looks complete, for pvmove(8).
  */
 char *
 dm_target_mirror_info(void *target_config)
@@ -1184,7 +1263,7 @@ dm_target_mirror_info(void *target_config)
 	mutex_enter(&mc->mtx);
 	synced = mc->nsynced;
 	/* A degraded mirror must never look complete to pvmove(8). */
-	if (mc->failed != 0 && synced == mc->nregions)
+	if (!mc->block && mc->failed != 0 && synced == mc->nregions)
 		synced--;
 	for (i = 0; i < mc->nlegs; i++)
 		health[i] = (mc->failed & (1U << i)) ? 'D' :
@@ -1338,6 +1417,7 @@ dm_target_mirror_destroy(dm_table_entry_t *table_en)
 		bufq_free(mc->blocked);
 		kmem_free(mc->insync, mc->bitmap_size);
 		kmem_free(mc->recent, mc->bitmap_size);
+		kmem_free(mc->torn, mc->bitmap_size);
 		if (mc->image != NULL)
 			kmem_free(mc->image, mc->image_size);
 		kmem_free(mc->busy, mc->nregions * sizeof(*mc->busy));

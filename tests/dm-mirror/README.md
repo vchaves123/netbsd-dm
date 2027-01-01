@@ -64,7 +64,7 @@ the log of each round stays in `run`, and the files of those that failed are in
 | G2 | A write that was cut off, or failed, is there or not; once somebody has read one of the two, it stays. | `t_crash` `t_fail` `t_lvm_crash` |
 | G3 | Nothing outside of the volume is touched. | `t_mirror` `t_size` |
 | G4 | Copies that are said to be equal are equal, and right. | `t_mirror` `t_crash` `t_lvconvert` |
-| G5 | One dead disk, with a copy or with the log, stops neither reads nor writes, and the kernel says so. | `t_fail` `t_replace` |
+| G5 | One dead disk gives no error: writes wait until the mirror is repaired, reads go on, and the kernel says so. | `t_fail` `t_hold` `t_replace` |
 | G6 | If all disks are away for a moment, nothing is lost. | `t_fail` |
 | G7 | A volume can be used while it is copied, moved or converted. | `t_mirror` `t_pvmove` `t_lvconvert` |
 | G8 | A crash at any moment is harmless. | `t_crash` `t_lvm_crash` `t_power` |
@@ -85,14 +85,23 @@ Some of this is a decision, and others are possible:
 - If a disk is missing when the machine starts, the mirrored volumes wait for
   somebody to start them with `vgchange -a y --partial`.  Booting from a mirrored
   volume is not a matter of these tests.
-- The volume goes on when the disk with the log dies.  Then nobody can know which
-  writes a crash has cut off, so in that case the copies may differ there; all
-  that was acknowledged is on both of them.
-- With the log in memory (`--mirrorlog core`) the first copy is the source of the
-  next one.  When its disk dies, everything can still be read, but writes may
-  fail, as they would be lost when that disk is back.
+- The volume goes on when the disk with the log dies, once the log is taken out.
+  Then nobody can know which writes a crash has cut off, so in that case the
+  copies may differ there; all that was acknowledged is on both of them.
+- No log can say which legs have failed, so the first copy is the source of the
+  next one.  With `block_on_error` in the table no write is acknowledged that a
+  leg has missed: writes wait until there is another table, and reads of what
+  may differ come from the first leg, or wait.  Without the word (`pvmove`, older
+  tables) a write that the first copy did not take fails.
 - A command may refuse to work on a volume with a dead disk, or while a copy is
   being made, but not harm the data.
+
+`t_fail` asks for `block_on_error` and has `repair.sh` running, which stands for
+the daemon: it waits for the events of a volume, takes out the dead legs and a
+dead log where the state allows it, and writes down the table in use.  After a
+repair the volume is made again from that table, and a disk that is back is added
+as a new copy.  Where nothing may be taken out, the test loads the same table
+again once the disks are back.  Only `bad_sector_on_the_source` is without the word.
 
 ## Why a PASS can be trusted
 
@@ -142,6 +151,7 @@ their plans.
 | `io.sh` `iocheck.c` | reads and writes that are verified |
 | `limit.c` | ends commands that hang |
 | `dm.sh` | volumes made with `dmsetup` |
+| `repair.sh` | takes the place of the daemon in `t_fail` |
 | `under.sh` | disks in a rump server that can fail and stall |
 | `driver.sh` | finds, checks and loads what is tested |
 | `rumpenv.sh` | the driver in a rump kernel, disks are files |

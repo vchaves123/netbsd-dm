@@ -48,6 +48,12 @@ if [ "$ON" = rump ]; then
 	{
 		dm suspend "disk$1"
 	}
+
+	# It works again, with what it had when it failed.
+	disk_is_back()
+	{
+		switch "disk$1" "0 $((MB * 2048)) linear /d$1 0"
+	}
 else
 	volumes_under()
 	{

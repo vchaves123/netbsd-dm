@@ -36,6 +36,7 @@ t_mirror.rump		60
 t_bitmap.rump		30
 t_event.rump		20
 t_hold.rump		30
+t_fail.rump		60
 t_crash.rump		90
 t_suspend.kernel	20
 t_mirror.kernel		60

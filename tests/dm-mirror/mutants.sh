@@ -63,34 +63,34 @@ short_log		t_size many_regions	state of the volume made again
 cut32			t_size far_away	/disk0 .*lost
 cut32			t_size large_volume	wrong: sector
 silent			t_fail first_copy_dies	the kernel did not say
-forgets_failed		t_fail first_copy_dies	stale
-tells_user		t_fail second_copy_dies	write error
-claims_health		t_fail second_copy_dies	waited in vain for v to be 'AD A'
-hides_write_errors	t_fail second_copy_dies	waited in vain for v to be 'AD A'
-hides_write_errors	t_fail second_copy_dies_log_in_memory	waited in vain
-acks_without_source	t_fail first_copy_dies_log_in_memory	stale
-forgets_failed		t_fail two_of_three_die	stale
+looks_incomplete	t_fail first_copy_dies	waited in vain for repair
+fails_without_need	t_fail second_copy_dies	write error
+claims_health		t_fail second_copy_dies	waited in vain for repair
+hides_write_errors	t_fail second_copy_dies	waited in vain for repair
+hides_write_errors	t_fail second_copy_dies_log_in_memory	waited in vain for repair
+no_second_try		t_fail first_copy_dies_log_in_memory	read error
+looks_incomplete	t_fail two_of_three_die	waited in vain for repair
 needs_log		t_fail log_dies	write error
-one_leg_without_log	t_fail log_dies_before_a_crash	after the crash: '3'|/disk1 .*stale
-acks_unrecorded		t_fail first_copy_dies_before_it_is_recorded	stale
-not_recorded		t_fail log_and_first_copy_die	stale
-forgets_failed		t_fail first_copy_and_log_die	stale
-forgets_failed		t_fail second_copy_and_log_die	stale
-gives_up_all		t_fail both_copies_die	read error
-forgets_failed		t_fail all_disks_die	stale
-not_recorded		t_fail log_and_first_copy_then_the_power	stale
-forgets_failed		t_fail first_copy_and_log_then_the_power	stale
-forgets_failed		t_fail second_copy_and_log_then_the_power	stale
-gives_up_all		t_fail both_copies_then_the_power	read error
-forgets_failed		t_fail all_disks_then_the_power	stale
-hides_write_errors	t_fail new_copy_dies_during_the_first_copy	in vain
-acks_without_source	t_fail source_dies_during_the_first_copy	wrong: sector|read error at
+drops_without_log	t_fail log_dies_before_a_crash	stale|lost|wrong: sector|after the crash: .3.
+acks_on_one_leg		t_fail first_copy_dies_before_it_is_recorded	stale
+fails_without_need	t_fail log_and_first_copy_die	write error
+looks_incomplete	t_fail first_copy_and_log_die	waited in vain for repair
+claims_health		t_fail second_copy_and_log_die	waited in vain for repair
+fails_without_need	t_fail both_copies_die	write errors
+fails_without_need	t_fail all_disks_die	write errors
+acks_on_one_leg		t_fail log_and_first_copy_then_the_power	stale|lost
+acks_on_one_leg		t_fail first_copy_and_log_then_the_power	stale|lost
+acks_on_one_leg		t_fail second_copy_and_log_then_the_power	stale|lost
+acks_on_one_leg		t_fail both_copies_then_the_power	stale|lost
+acks_on_one_leg		t_fail all_disks_then_the_power	stale|lost
+looks_complete		t_fail new_copy_dies_during_the_first_copy	the copy was over
+looks_complete		t_fail source_dies_during_the_first_copy	waited in vain for repair
 no_second_try		t_fail bad_sector_on_the_first_copy	read error
 hides_errors		t_fail bad_sector_on_the_second_copy	wrong: sector
-bad_copy_passes		t_fail bad_sector_on_the_source	over too soon
-only_first		t_fail bad_sector_after_a_crash	read error
+bad_copy_passes		t_fail bad_sector_on_the_source	over too soon|wrong: sector
+mixed_reads		t_fail bad_sector_after_a_crash	wrong: sector|stale|holds write
 hides_write_errors	t_refusing log_on_disk	wrong: sector
-acks_without_source	t_refusing log_in_memory	wrong: sector|read error at
+acks_first_dead		t_refusing log_in_memory	wrong: sector|read error at
 hides_write_errors	t_refusing new_copy	waited in vain for v to be 'AD A'
 returns_at_once		t_event waits		w does not wait
 event_too_early		t_event second_copy_dies	what w saw: '[0-9]+ [0-9]+ AA A'
@@ -120,6 +120,17 @@ held_blocks_suspend	t_hold waiter_repairs	waited in vain for the volume to be re
 leg_before_mark		t_hold power_cut	holds write [0-9]+
 stays_suspended		t_hold suspend_interrupted	the volume not to be suspended
 forgets_returned	t_hold comes_back_late	the suspend did not wait
+looks_incomplete	t_hold first_copy_dies	regions of v that are equal
+holds_first_only	t_hold second_copy_dies	waited in vain for the writes to stop
+holds_second_only	t_hold old_table_again	waited in vain for the writes to stop
+acks_on_one_leg		t_hold old_disk_after_power	waited in vain for the writes to stop
+reads_torn		t_hold torn_read	z was read, not held
+torn_read_fails		t_hold torn_read	read error|ended with status
+reads_torn		t_hold torn_then_power	z was read, not held
+copies_while_held	t_hold copy_is_held	says that all [0-9]+ regions are equal|over too soon
+fails_without_need	t_hold both_die	write errors
+ignores_log		t_hold three_legs	sectors that only a full copy would change
+acks_first_dead		t_hold first_copy_without_the_word	should have been refused
 "
 
 LIB=$(cd "$(dirname "$0")" && pwd)
