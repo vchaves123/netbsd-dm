@@ -25,6 +25,13 @@ The first commit of each imported file is the unmodified original.
   volume, during the first copy (`pvmove` included) and always with
   `--mirrorlog core`: that disk is the source of the next copy.  So a core log
   mirror does not take writes once its first disk is dead; use the disk log.
+- The bitmap on the disk has the format of LVM2 on Linux.  It does not say which
+  disk has failed, so after a restart, or when a table is loaded again, a disk
+  that failed and came back is taken for good, and its old data can replace what
+  was written meanwhile.  Until the failed disk is taken out automatically, do
+  not use this version for data that matters.
+- Mirrors made with the older format are copied again in full, from their first
+  disk.  Undo them, and let every `pvmove` end, before changing the driver.
 
 ## Parts
 
@@ -56,5 +63,5 @@ the module, use `vnd0` to `vnd3`, and create and destroy the volume group
 `dmtest`, so run them only on a test machine.  What a `PASS` means, and why it can
 be trusted, is in [their README](tests/dm-mirror/README.md).
 
-They were rewritten after the last change of the driver and of `lvm`, and have
-not been run with either of them yet.
+With the driver of the branch `master`, 110 of the 140 cases pass.  Most of the
+other 30 show known defects of the mirror, and two are old defects of `lvm`.

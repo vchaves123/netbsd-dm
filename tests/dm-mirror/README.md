@@ -76,6 +76,7 @@ the log of each round stays in `run`, and the files of those that failed are in
 | G14 | Nothing is left behind. | all of them |
 | G15 | Volumes without a mirror work as before. | `t_suspend` `t_plain` |
 | G16 | A sector that cannot be read is taken from the other copy.  If there is none, only that sector is lost, and `pvmove` says that it cannot go on. | `t_fail` `t_refusing` `t_pvmove` |
+| G17 | The bitmap on the disk is the one of LVM2 on Linux. | `t_bitmap` |
 
 Some of this is a decision, and others are possible:
 
@@ -107,8 +108,8 @@ The tests are tested as well, and `run.sh` does nothing before that has worked:
 - `selftest.sh` puts the parts they are made of in front of something wrong, such
   as a command that hangs, a sector that is stale, a check that was not made, or
   a driver that was built from other sources.
-- `mutants.sh` runs `t_suspend`, `t_mirror`, `t_crash`, `t_size`, `t_fail` and
-  `t_refusing` with `fakedm`, a program that does what the driver has to do.
+- `mutants.sh` runs `t_suspend`, `t_mirror`, `t_bitmap`, `t_crash`, `t_size`,
+  `t_fail` and `t_refusing` with `fakedm`, a program that does what the driver has to do.
   They have to pass.  Then it makes one mistake after the other, and each time
   the right case has to fail, for the right reason.
 
@@ -144,4 +145,5 @@ their plans.
 | `lvmenv.sh` | the same with `lvm`, which finds each disk as a `ccd` of one part |
 | `fakeenv.sh` `fakedm.c` | no driver, to test the tests |
 | `selftest.sh` `mutants.sh` | the tests of the tests |
+| `linux-bitmaps` | written by a real Linux |
 | `io_loop.sh` | load on a file system, to be used by hand |

@@ -1,4 +1,4 @@
-# Raw disk profile: peregrino, sd1
+# Raw disk profile of the test machine
 
 fio 3.19 (patched, see `fio-netbsd-chardev.patch`), `disk-profile.sh`, 20 s per
 test, 20 GiB span filled with random data, 2026-12-31.  The disk is a 100 GB

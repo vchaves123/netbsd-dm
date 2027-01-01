@@ -206,8 +206,11 @@ fake_pwrite(int fd, const void *buf, size_t len, off_t at)
 #define MAXVOLUMES	8
 #define MAXTARGETS	4
 #define PACE		(4 << 11)		/* sectors to copy between two breaks */
-#define LOG_MAGIC	0x474f4c454b4146ULL
-#define LOG_REGIONS	4096			/* byte where the regions start */
+#define LOG_MAGIC	0x4d695272		/* of LVM2 */
+#define LOG_VERSION	2
+#define LOG_BITS	(WRONG("own_place") ? 2048 : 1024)	/* byte */
+#define RECORD_MAGIC	0x474f4c454b4146ULL
+#define RECORD_SIZE	4096			/* at the end of the disk */
 
 struct disk {
 	int fd;
@@ -236,7 +239,17 @@ struct table {
 };
 
 struct log_header {
-	uint64_t magic, nregions, region, failed, complete;
+	uint32_t magic, version;
+	uint64_t nregions;
+};
+
+/*
+ * The log of LVM2 has no place for this.  In the end it will be lvm that takes a
+ * leg that has failed out of the mirror; here a note on the same disk, far away
+ * from the log, stands for that.
+ */
+struct record {
+	uint64_t magic, failed, complete;
 };
 
 struct mirror {
@@ -250,6 +263,9 @@ struct mirror {
 	unsigned int failed;		/* legs that have missed something */
 	bool complete;			/* all was the same once */
 	bool log_failed, stop;
+	bool log_unknown;		/* nobody may change it */
+	uint8_t *bits;			/* as they are on the log */
+	size_t nbits;			/* bytes */
 	bool recording;			/* "failed" is not on the log yet */
 	pthread_t copier;
 };
@@ -351,7 +367,7 @@ nap(void)
 }
 
 /*
- * The log of a mirror: a header, and a byte for each region, 1 if the legs are
+ * The log of a mirror: a header, and a bit for each region, 1 if the legs are
  * the same there.  With the lock held.
  */
 
@@ -393,32 +409,71 @@ log_header(struct mirror *m)
 	}
 	m->recording = false;
 
-	const struct log_header h = { LOG_MAGIC, m->nregions, m->t->region,
+	const struct record r = { RECORD_MAGIC,
 	    WRONG("forgets_failed") ? 0 : m->failed, m->complete };
 
-	return log_write(m, &h, sizeof(h), 0);
+	return m->t->log < 0 || log_write(m, &r, sizeof(r),
+	    disk[m->t->log].sectors * SECTOR - RECORD_SIZE);
+}
+
+static void
+set_bit(struct mirror *m, uint64_t region, uint8_t same)
+{
+	const unsigned int n = region % 8;
+	const uint8_t bit = (uint8_t)(1U << (WRONG("highest_first") ? 7 - n :
+	    n));
+
+	if ((same != 0) != WRONG("wrong_sense"))
+		m->bits[region / 8] |= bit;
+	else
+		m->bits[region / 8] &= (uint8_t)~bit;
+}
+
+static bool
+get_bit(const struct mirror *m, uint64_t region)
+{
+	const unsigned int n = region % 8;
+
+	return ((m->bits[region / 8] >> (WRONG("highest_first") ? 7 - n : n) &
+	    1) != 0) != WRONG("wrong_sense");
 }
 
 static void
 log_region(struct mirror *m, uint64_t region, uint8_t same)
 {
 
-	if (!m->log_failed && !(WRONG("short_log") && region >= 4096))
-		log_write(m, &same, 1, LOG_REGIONS + region);
+	if (m->log_failed || m->t->log < 0 ||
+	    (WRONG("short_log") && region >= 4096))
+		return;
+	set_bit(m, region, same);
+	log_write(m, &m->bits[region / 8], 1, LOG_BITS + region / 8);
 }
 
+/* The header comes last, as it says that the rest is right. */
 static bool
 log_all(struct mirror *m)
 {
+	const struct log_header h = { LOG_MAGIC, LOG_VERSION, m->nregions };
+	uint8_t zeros[1024 - sizeof(h)] = { 0 };
+	uint64_t i;
 
-	return log_write(m, m->same, WRONG("short_log") ? smaller(m->nregions,
-	    4096) : m->nregions, LOG_REGIONS) && log_header(m);
+	if (m->t->log < 0)
+		return true;
+	memset(m->bits, 0, m->nbits);
+	for (i = 0; i < m->nregions; i++)
+		set_bit(m, i, m->same[i]);
+	return log_write(m, m->bits, WRONG("short_log") ? smaller(m->nbits,
+	    512) : m->nbits, LOG_BITS) &&
+	    (!WRONG("clears_rest") ||
+	    log_write(m, zeros, sizeof(zeros), sizeof(h))) &&
+	    log_header(m) && log_write(m, &h, sizeof(h), 0);
 }
 
 static void
 log_read(struct mirror *m)
 {
 	struct log_header h;
+	struct record r;
 	uint64_t i;
 	const int fd = m->t->log < 0 ? -1 : disk[m->t->log].fd;
 
@@ -426,18 +481,34 @@ log_read(struct mirror *m)
 		memset(m->same, 1, m->nregions);
 		m->complete = true;
 	} else if (fd == -1 || WRONG("ignores_log") || disk[m->t->log].dead ||
-	    pread(fd, &h, sizeof(h), 0) != sizeof(h) || h.magic != LOG_MAGIC ||
-	    h.nregions != m->nregions || h.region != m->t->region ||
-	    pread(fd, m->same, m->nregions, LOG_REGIONS) !=
-	    (ssize_t)m->nregions) {
+	    pread(fd, &h, sizeof(h), 0) != sizeof(h) ||
+	    (h.magic != LOG_MAGIC && !WRONG("any_magic")) ||
+	    pread(fd, m->bits, m->nbits, LOG_BITS) != (ssize_t)m->nbits) {
 		memset(m->same, m->t->nosync, m->nregions);
 		m->complete = m->t->nosync;
 		log_all(m);
+	} else if (h.version != LOG_VERSION &&
+	    (h.version != 1 || WRONG("no_old_version")) &&
+	    !WRONG("any_version")) {
+		say("dm mirror: log device 0:%d has the unknown version %u\n"
+		    "dm mirror: log device 0:%d failed\n", m->t->log,
+		    h.version, m->t->log);
+		m->log_failed = m->log_unknown = true;
 	} else {
-		m->failed = (unsigned int)h.failed;
-		m->complete = h.complete != 0;
+		for (i = 0; i < m->nregions; i++)
+			m->same[i] = (i < h.nregions || WRONG("any_number")) &&
+			    get_bit(m, i);
 		if (WRONG("trusts_half_a_copy"))
 			memset(m->same, 1, m->nregions);
+		if (pread(fd, &r, sizeof(r), (off_t)(disk[m->t->log].sectors *
+		    SECTOR - RECORD_SIZE)) == sizeof(r) &&
+		    r.magic == RECORD_MAGIC) {
+			m->failed = (unsigned int)r.failed;
+			m->complete = r.complete != 0;
+		} else
+			m->complete = memchr(m->same, 0, m->nregions) == NULL;
+		if (!WRONG("trusts_half_a_copy"))
+			log_all(m);
 	}
 	for (i = 0; i < m->nregions; i++)
 		m->nsame += m->same[i];
@@ -515,7 +586,7 @@ mirror_write(struct mirror *m, uint8_t *data, uint64_t at, uint64_t n)
 	if ((WRONG("one_leg") && m->complete) ||
 	    (WRONG("one_leg_without_log") && m->log_failed))
 		tried = 1;
-	if (WRONG("needs_log") && m->log_failed)
+	if ((WRONG("needs_log") && m->log_failed) || m->log_unknown)
 		tried = 0;
 	pthread_mutex_unlock(&lock);
 
@@ -663,7 +734,8 @@ to_copy(const struct mirror *m, uint64_t from)
 	const unsigned int legs = all_legs(m) & ~m->failed;
 	uint64_t i, r;
 
-	if ((legs & (legs - 1)) == 0 || m->nsame == m->nregions)
+	if ((legs & (legs - 1)) == 0 || m->nsame == m->nregions ||
+	    m->log_unknown)
 		return m->nregions;
 	for (i = 0; i < m->nregions; i++) {
 		r = (from + i) % m->nregions;
@@ -739,6 +811,8 @@ mirror_begin(struct volume *v, const struct target *t)
 	m->t = t;
 	m->nregions = (t->length + t->region - 1) / t->region;
 	m->same = calloc(1, m->nregions);
+	m->nbits = (m->nregions + 63) / 64 * 8;
+	m->bits = calloc(1, m->nbits);
 	m->writers = calloc(1, m->nregions);
 	m->hopeless = calloc(1, m->nregions);
 	log_read(m);
@@ -756,9 +830,10 @@ mirror_end(struct mirror *m)
 	pthread_mutex_unlock(&lock);
 	pthread_join(m->copier, NULL);
 	pthread_mutex_lock(&lock);
-	if (m->log_failed && !WRONG("not_recorded"))
+	if (m->log_failed && !m->log_unknown && !WRONG("not_recorded"))
 		log_all(m);
 	free(m->same);
+	free(m->bits);
 	free(m->writers);
 	free(m->hopeless);
 	free(m);

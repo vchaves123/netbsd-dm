@@ -142,6 +142,18 @@ case_remove_while_copying()
 	io_right lv1
 }
 
+# lvm makes the log just as large as the bitmap of Linux needs it, to the sector.
+case_small_extents()
+{
+	plan 12
+	disks 3 200
+	lvm_ok vgchange -s 1k $VG
+	mirrored_lv lv0 128 2 0 1
+	is "KiB for the log" "$(lvm_out lvs --noheadings --units k \
+	    --nosuffix -o lv_size $VG/lv0_mlog | tr -d ' ')" 2.00
+	created "lv0=0+1/2" 2
+}
+
 # Several mirrors at the same time, while somebody asks for their state again and
 # again.
 case_several_at_once()
@@ -180,4 +192,4 @@ case_several_at_once()
 }
 
 cases two_copies three_copies log_in_memory without_first_copy extend \
-    reduce rename remove_while_copying several_at_once
+    small_extents reduce rename remove_while_copying several_at_once

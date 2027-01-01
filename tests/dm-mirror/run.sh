@@ -33,9 +33,11 @@ set -u
 ALL="
 t_suspend.rump		20
 t_mirror.rump		60
+t_bitmap.rump		30
 t_crash.rump		90
 t_suspend.kernel	20
 t_mirror.kernel		60
+t_bitmap.kernel		30
 t_crash.kernel		120
 t_fail.kernel		60
 t_refusing.kernel	30

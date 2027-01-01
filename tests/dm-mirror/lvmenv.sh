@@ -94,7 +94,8 @@ lvm_says()
 		says="$says type lvm2" ;;
 	vgchange)
 		says="[0-9]+ logical volume\(s\) in volume group \"$VG\" now"
-		says="$says active" ;;
+		says="$says active"
+		says="$says|Volume group \"$VG\" successfully changed" ;;
 	lvcreate)
 		says="Logical volume \"$lv\" created"
 		case " $* " in

@@ -43,13 +43,19 @@ __KERNEL_RCSID(0, "$NetBSD$");
  *
  * With the "core" log the state is kept in memory only, and the first leg is
  * copied again whenever the table is loaded.  With the "disk" log a bitmap
- * of the regions that may differ is kept on the log device: a region is
+ * of the regions that are equal is kept on the log device: a region is
  * marked there before it is written, and unmarked once it has been idle.
- * After a crash only the marked regions are copied.  The log also records
- * the legs that failed, so that a stale leg is never used again.
+ * After a crash only the marked regions are copied.
  *
- * Layout of the log device, in blocks of MIRROR_LOG_BLOCK bytes: block 0 is
- * the header, the bitmap follows.  Numbers are little endian.
+ * The log has the format of the mirrors of LVM2, so that it can be used by
+ * other systems: a header, and from byte MIRROR_LOG_BITS_OFFSET one bit for
+ * each region, the lowest bit first.  It is set if the region is equal, and
+ * clear if it is marked.  Numbers are little endian.  What is between the
+ * header and the bits is not ours and stays as it is.
+ *
+ * There is no place in it for the legs that failed.  XXX Until somebody takes
+ * such a leg out of the table, it is taken for good when the table is loaded
+ * again.
  */
 
 #include <sys/types.h>
@@ -71,24 +77,24 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #define MIRROR_NO_REGION	UINT64_MAX
 #define MIRROR_MAX_REGIONS	(1U << 24)
 
-#define MIRROR_LOG_MAGIC	0x524f52524d44424eULL	/* "NBDMRROR" */
-#define MIRROR_LOG_VERSION	1
-#define MIRROR_LOG_BLOCK	4096
-#define MIRROR_LOG_BITS		(MIRROR_LOG_BLOCK * NBBY)
+#define MIRROR_LOG_MAGIC	0x4d695272
+#define MIRROR_LOG_VERSION	2
+#define MIRROR_LOG_BITS_OFFSET	1024
+#define MIRROR_LOG_BLOCK	4096	/* written at a time */
+#define MIRROR_LOG_MAX_SIZE	\
+	(MIRROR_LOG_BITS_OFFSET + MIRROR_MAX_REGIONS / NBBY)
+/* A bitmap of the blocks of the log. */
+#define MIRROR_LOG_DIRTY_SIZE	\
+	howmany(howmany(MIRROR_LOG_MAX_SIZE, MIRROR_LOG_BLOCK), NBBY)
 #define MIRROR_CLEAN_TICKS	(5 * hz)
 /* Bytes copied at a time, with one request per MAXPHYS all in flight. */
 #define MIRROR_COPY_WINDOW	(4 * 1024 * 1024)
 #define MIRROR_COPY_REQS	(MIRROR_COPY_WINDOW / MAXPHYS)
 
 struct mirror_log_header {
-	uint64_t magic;
+	uint32_t magic;
 	uint32_t version;
-	uint32_t nlegs;
-	uint64_t region_size;
-	uint64_t length;
-	uint64_t offset[MIRROR_MAX_LEGS];
-	uint32_t failed;		/* bitmap of failed legs */
-	uint32_t initialized;		/* the legs were made equal once */
+	uint64_t nregions;
 };
 
 struct mirror_leg {
@@ -112,7 +118,6 @@ struct mirror_write {
 	unsigned int good;		/* bitmap of legs written */
 	bool ok;
 	bool source_error;		/* the first leg refused it */
-	TAILQ_ENTRY(mirror_write) entry;
 	struct mirror_part part[MIRROR_MAX_LEGS];
 };
 
@@ -124,8 +129,6 @@ struct mirror_read {
 	unsigned int tried;		/* bitmap of legs tried */
 	TAILQ_ENTRY(mirror_read) entry;
 };
-
-TAILQ_HEAD(mirror_writes, mirror_write);
 
 struct mirror_config {
 	unsigned int nlegs;
@@ -143,7 +146,6 @@ struct mirror_config {
 	unsigned int failed;		/* bitmap of failed legs */
 	bool initialized;
 	bool log_failed;
-	bool header_dirty;		/* failed legs not recorded yet */
 	bool copy_error;
 	uint8_t *insync;		/* bitmap: the region is equal */
 	uint32_t nsynced;
@@ -152,15 +154,14 @@ struct mirror_config {
 	uint64_t copy_last;		/*   empty if first > last */
 	uint32_t *busy;			/* writes in flight per region */
 	uint8_t *recent;		/* bitmap: written lately */
-	uint8_t *marks;			/* bitmap on the log device */
+	uint8_t *image;			/* of the log device */
 	size_t bitmap_size;		/* of insync and recent */
-	size_t marks_size;		/* of marks */
+	size_t image_size;		/* of image */
 
 	/* Queues for the worker. */
 	struct bufq_state *held;	/* writes to the region being copied */
 	struct bufq_state *unmarked;	/* writes to regions not marked yet */
 	TAILQ_HEAD(, mirror_read) retry;
-	struct mirror_writes unrecorded; /* done, waiting for the header */
 
 	bool loaded;			/* the log was read */
 	bool running;			/* the worker exists */
@@ -168,6 +169,7 @@ struct mirror_config {
 };
 
 static void mirror_write_start(struct mirror_config *, struct buf *);
+static uint8_t *mirror_log_bits(uint8_t *);
 
 static bool
 bit_get(const uint8_t *map, uint32_t n)
@@ -289,8 +291,6 @@ mirror_fail_leg(struct mirror_config *mc, unsigned int leg)
 	if (mc->failed & (1U << leg))
 		return;
 	mc->failed |= 1U << leg;
-	if (mc->log != NULL)
-		mc->header_dirty = true;
 	printf("dm mirror: %s failed\n", mc->leg[leg].pdev->udev_name);
 	cv_broadcast(&mc->cv);
 }
@@ -500,15 +500,6 @@ mirror_write_finish(struct mirror_write *mw)
 	for (region = mw->first; region <= mw->last; region++)
 		mc->busy[region]--;
 	cv_broadcast(&mc->cv);
-	/*
-	 * A write that did not reach every leg must not be acknowledged
-	 * before the failure is on the log.
-	 */
-	if (mc->header_dirty) {
-		TAILQ_INSERT_TAIL(&mc->unrecorded, mw, entry);
-		mutex_exit(&mc->mtx);
-		return;
-	}
 	mutex_exit(&mc->mtx);
 
 	mirror_write_complete(mw);
@@ -569,7 +560,7 @@ mirror_write_start(struct mirror_config *mc, struct buf *bp)
 		goto queued;
 	}
 	for (region = first; mc->log != NULL && region <= last; region++) {
-		if (bit_get(mc->marks, region))
+		if (!bit_get(mirror_log_bits(mc->image), region))
 			continue;
 		bufq_put(mc->unmarked, bp);
 		cv_broadcast(&mc->cv);
@@ -623,53 +614,36 @@ mirror_log_fail(struct mirror_config *mc)
 	mc->log_failed = true;
 }
 
-static int
-mirror_log_write_header(struct mirror_config *mc)
+/* The bits of the regions in an image of the log. */
+static uint8_t *
+mirror_log_bits(uint8_t *image)
 {
-	struct mirror_log_header *h;
-	unsigned int i;
-	void *block;
-	int error;
 
-	block = kmem_zalloc(MIRROR_LOG_BLOCK, KM_SLEEP);
-	h = block;
-	h->magic = htole64(MIRROR_LOG_MAGIC);
-	h->version = htole32(MIRROR_LOG_VERSION);
-	h->nlegs = htole32(mc->nlegs);
-	h->region_size = htole64(mc->region_size);
-	h->length = htole64(mc->length);
-	for (i = 0; i < mc->nlegs; i++)
-		h->offset[i] = htole64(mc->leg[i].offset);
-	mutex_enter(&mc->mtx);
-	h->failed = htole32(mc->failed);
-	h->initialized = htole32(mc->initialized);
-	mc->header_dirty = false;
-	mutex_exit(&mc->mtx);
-
-	error = mirror_io(mc->log, B_WRITE, 0, block, MIRROR_LOG_BLOCK);
-	if (error == 0)
-		error = mirror_flush(mc->log);
-	kmem_free(block, MIRROR_LOG_BLOCK);
-
-	return error;
+	return image + MIRROR_LOG_BITS_OFFSET;
 }
 
-/* Write the blocks of the bitmap set in "dirty" from "image". */
+/* The block of the log that has the bit of this region. */
+static uint32_t
+mirror_log_block(uint32_t region)
+{
+
+	return (MIRROR_LOG_BITS_OFFSET + region / NBBY) / MIRROR_LOG_BLOCK;
+}
+
+/* Write the blocks of the log set in "dirty" from "image". */
 static int
-mirror_log_write_marks(struct mirror_config *mc, const uint8_t *image,
+mirror_log_write(struct mirror_config *mc, const uint8_t *image,
     const uint8_t *dirty)
 {
-	const uint32_t nblocks = mc->marks_size / MIRROR_LOG_BLOCK;
-	uint32_t i;
+	size_t off;
 	int error;
 
-	for (i = 0; i < nblocks; i++) {
-		if (!bit_get(dirty, i))
+	for (off = 0; off < mc->image_size; off += MIRROR_LOG_BLOCK) {
+		if (!bit_get(dirty, off / MIRROR_LOG_BLOCK))
 			continue;
-		error = mirror_io(mc->log, B_WRITE,
-		    (1 + (uint64_t)i) * (MIRROR_LOG_BLOCK / DEV_BSIZE),
-		    __UNCONST(image + (size_t)i * MIRROR_LOG_BLOCK),
-		    MIRROR_LOG_BLOCK);
+		error = mirror_io(mc->log, B_WRITE, off / DEV_BSIZE,
+		    __UNCONST(image + off),
+		    MIN(MIRROR_LOG_BLOCK, mc->image_size - off));
 		if (error)
 			return error;
 	}
@@ -685,24 +659,23 @@ static void
 mirror_mark_and_issue(struct mirror_config *mc)
 {
 	struct bufq_state *batch;
-	uint8_t *image, dirty[howmany(MIRROR_MAX_REGIONS,
-	    MIRROR_LOG_BITS * NBBY)];
+	uint8_t *image, dirty[MIRROR_LOG_DIRTY_SIZE];
 	uint64_t first, last, region;
 	struct buf *bp;
 	bool failed;
 	int error = 0;
 
 	memset(dirty, 0, sizeof(dirty));
-	image = kmem_alloc(mc->marks_size, KM_SLEEP);
+	image = kmem_alloc(mc->image_size, KM_SLEEP);
 	bufq_alloc(&batch, "fcfs", 0);
 
 	mutex_enter(&mc->mtx);
-	memcpy(image, mc->marks, mc->marks_size);
+	memcpy(image, mc->image, mc->image_size);
 	while ((bp = bufq_get(mc->unmarked)) != NULL) {
 		mirror_range(mc, bp, &first, &last);
 		for (region = first; region <= last; region++) {
-			bit_put(image, region);
-			bit_put(dirty, region / MIRROR_LOG_BITS);
+			bit_clear(mirror_log_bits(image), region);
+			bit_put(dirty, mirror_log_block(region));
 		}
 		bufq_put(batch, bp);
 	}
@@ -710,14 +683,14 @@ mirror_mark_and_issue(struct mirror_config *mc)
 	mutex_exit(&mc->mtx);
 
 	if (!failed)
-		error = mirror_log_write_marks(mc, image, dirty);
+		error = mirror_log_write(mc, image, dirty);
 
 	mutex_enter(&mc->mtx);
 	if (error)
 		mirror_log_fail(mc);
 	failed = mc->log_failed;
 	if (!failed)
-		memcpy(mc->marks, image, mc->marks_size);
+		memcpy(mc->image, image, mc->image_size);
 	mutex_exit(&mc->mtx);
 
 	while ((bp = bufq_get(batch)) != NULL) {
@@ -728,7 +701,7 @@ mirror_mark_and_issue(struct mirror_config *mc)
 	}
 
 	bufq_free(batch);
-	kmem_free(image, mc->marks_size);
+	kmem_free(image, mc->image_size);
 }
 
 /*
@@ -738,8 +711,7 @@ mirror_mark_and_issue(struct mirror_config *mc)
 static void
 mirror_unmark(struct mirror_config *mc, bool all)
 {
-	uint8_t *image, dirty[howmany(MIRROR_MAX_REGIONS,
-	    MIRROR_LOG_BITS * NBBY)];
+	uint8_t *image, dirty[MIRROR_LOG_DIRTY_SIZE];
 	uint32_t region, n = 0;
 	int error;
 
@@ -752,12 +724,12 @@ mirror_unmark(struct mirror_config *mc, bool all)
 		return;
 	}
 	for (region = 0; region < mc->nregions; region++) {
-		if (!bit_get(mc->marks, region) ||
+		if (bit_get(mirror_log_bits(mc->image), region) ||
 		    !bit_get(mc->insync, region) || mc->busy[region] != 0 ||
 		    (!all && bit_get(mc->recent, region)))
 			continue;
-		bit_clear(mc->marks, region);
-		bit_put(dirty, region / MIRROR_LOG_BITS);
+		bit_put(mirror_log_bits(mc->image), region);
+		bit_put(dirty, mirror_log_block(region));
 		n++;
 	}
 	memset(mc->recent, 0, mc->bitmap_size);
@@ -766,121 +738,109 @@ mirror_unmark(struct mirror_config *mc, bool all)
 	if (n == 0)
 		return;
 
-	image = kmem_alloc(mc->marks_size, KM_SLEEP);
+	image = kmem_alloc(mc->image_size, KM_SLEEP);
 	/* The data must be stable before its mark goes away. */
 	error = mirror_flush_legs(mc);
 	if (error == 0) {
 		mutex_enter(&mc->mtx);
-		memcpy(image, mc->marks, mc->marks_size);
+		memcpy(image, mc->image, mc->image_size);
 		mutex_exit(&mc->mtx);
-		error = mirror_log_write_marks(mc, image, dirty);
+		error = mirror_log_write(mc, image, dirty);
 		if (error) {
 			mutex_enter(&mc->mtx);
 			mirror_log_fail(mc);
 			mutex_exit(&mc->mtx);
 		}
 	}
-	kmem_free(image, mc->marks_size);
-}
-
-/* Record the failed legs, then acknowledge the writes waiting for that. */
-static void
-mirror_record(struct mirror_config *mc)
-{
-	struct mirror_writes done = TAILQ_HEAD_INITIALIZER(done);
-	struct mirror_write *mw;
-	int error;
-
-	error = mirror_log_write_header(mc);
-
-	mutex_enter(&mc->mtx);
-	if (error)
-		mirror_log_fail(mc);
-	TAILQ_CONCAT(&done, &mc->unrecorded, entry);
-	mutex_exit(&mc->mtx);
-
-	while ((mw = TAILQ_FIRST(&done)) != NULL) {
-		TAILQ_REMOVE(&done, mw, entry);
-		if (error)
-			mw->ok = false;
-		mirror_write_complete(mw);
-	}
+	kmem_free(image, mc->image_size);
 }
 
 /*
- * Read the log, or start a new one if it does not describe this mirror.
+ * Nothing is known about the regions: copy nothing, and refuse writes, which
+ * could not be marked.
+ */
+static void
+mirror_log_unusable(struct mirror_config *mc)
+{
+
+	mutex_enter(&mc->mtx);
+	mirror_log_fail(mc);
+	mc->copy_error = true;
+	memset(mc->image, 0xff, mc->image_size);
+	memset(mc->insync, 0, mc->bitmap_size);
+	mc->nsynced = 0;
+	mutex_exit(&mc->mtx);
+}
+
+/*
+ * Read the log, or start a new one if there is none.  The log does not say
+ * which legs have failed, nor whether the legs were ever equal: that is only
+ * known if all regions are.
  */
 static void
 mirror_log_load(struct mirror_config *mc)
 {
-	struct mirror_log_header *h;
-	uint8_t *all;
-	uint32_t region, i;
-	void *block;
-	bool valid;
+	struct mirror_log_header *h = (void *)mc->image;
+	uint8_t *bits = mirror_log_bits(mc->image);
+	uint8_t dirty[MIRROR_LOG_DIRTY_SIZE];
+	uint64_t known;
+	uint32_t region, format, tail;
 	int error;
 
-	block = kmem_alloc(MIRROR_LOG_BLOCK, KM_SLEEP);
-	h = block;
-	error = mirror_io(mc->log, B_READ, 0, block, MIRROR_LOG_BLOCK);
-	valid = error == 0 &&
-	    le64toh(h->magic) == MIRROR_LOG_MAGIC &&
-	    le32toh(h->version) == MIRROR_LOG_VERSION &&
-	    le32toh(h->nlegs) == mc->nlegs &&
-	    le64toh(h->region_size) == mc->region_size &&
-	    le64toh(h->length) == mc->length;
-	for (i = 0; valid && i < mc->nlegs; i++)
-		valid = le64toh(h->offset[i]) == mc->leg[i].offset;
-
-	if (valid) {
-		error = mirror_io(mc->log, B_READ,
-		    MIRROR_LOG_BLOCK / DEV_BSIZE, mc->marks, MIRROR_LOG_BLOCK);
-		for (i = 1; error == 0 &&
-		    i < mc->marks_size / MIRROR_LOG_BLOCK; i++)
-			error = mirror_io(mc->log, B_READ,
-			    (1 + (uint64_t)i) * (MIRROR_LOG_BLOCK / DEV_BSIZE),
-			    mc->marks + (size_t)i * MIRROR_LOG_BLOCK,
-			    MIRROR_LOG_BLOCK);
+	error = mirror_io_window(mc->log, B_READ, 0, mc->image,
+	    mc->image_size);
+	if (error) {
+		mirror_log_unusable(mc);
+		return;
 	}
+
+	if (le32toh(h->magic) == MIRROR_LOG_MAGIC) {
+		format = le32toh(h->version);
+		if (format != 1 && format != MIRROR_LOG_VERSION) {
+			/* It is not ours to change. */
+			printf("dm mirror: log device %s has the unknown "
+			    "version %u\n", mc->log->udev_name, format);
+			mirror_log_unusable(mc);
+			return;
+		}
+		/* A new one of lvm has the largest number here. */
+		known = le64toh(h->nregions);
+	} else {
+		/* Every region needs a copy, unless told otherwise. */
+		memset(bits, mc->nosync ? 0xff : 0, mc->bitmap_size);
+		known = mc->nregions;
+	}
+
+	/* The volume may have grown.  What follows the bits is cleared. */
+	tail = roundup((uint64_t)mc->nregions, 64);
+	for (region = MIN(known, mc->nregions); region < mc->nregions;
+	    region++)
+		bit_clear(bits, region);
+	for (region = mc->nregions; region < tail; region++)
+		bit_clear(bits, region);
 
 	mutex_enter(&mc->mtx);
-	if (error) {
-		/*
-		 * Neither the marks nor the failed legs are known: copy
-		 * nothing, and refuse writes, which could not be marked.
-		 */
-		mirror_log_fail(mc);
-		mc->copy_error = true;
-		memset(mc->marks, 0, mc->marks_size);
-		mc->nsynced = 0;
-		memset(mc->insync, 0, mc->bitmap_size);
-	} else if (valid) {
-		mc->failed = le32toh(h->failed);
-		mc->initialized = le32toh(h->initialized) != 0;
-		mc->nsynced = 0;
-		memset(mc->insync, 0, mc->bitmap_size);
-		for (region = 0; region < mc->nregions; region++)
-			if (!bit_get(mc->marks, region)) {
-				bit_put(mc->insync, region);
-				mc->nsynced++;
-			}
-	}
+	mc->nsynced = 0;
+	memset(mc->insync, 0, mc->bitmap_size);
+	for (region = 0; region < mc->nregions; region++)
+		if (bit_get(bits, region)) {
+			bit_put(mc->insync, region);
+			mc->nsynced++;
+		}
+	mc->initialized = mc->nsynced == mc->nregions;
 	mutex_exit(&mc->mtx);
-	kmem_free(block, MIRROR_LOG_BLOCK);
 
-	if (error || valid)
-		return;
-
-	/* A new log: every region needs a copy, unless told otherwise. */
-	memset(mc->marks, mc->nosync ? 0 : 0xff, mc->marks_size);
-	all = kmem_alloc(howmany(MIRROR_MAX_REGIONS, MIRROR_LOG_BITS * NBBY),
-	    KM_SLEEP);
-	memset(all, 0xff,
-	    howmany(MIRROR_MAX_REGIONS, MIRROR_LOG_BITS * NBBY));
-	error = mirror_log_write_marks(mc, mc->marks, all);
-	if (error == 0)
-		error = mirror_log_write_header(mc);
-	kmem_free(all, howmany(MIRROR_MAX_REGIONS, MIRROR_LOG_BITS * NBBY));
+	/* The header makes the bits valid, so it has to come after them. */
+	memset(dirty, 0xff, sizeof(dirty));
+	error = mirror_log_write(mc, mc->image, dirty);
+	if (error == 0) {
+		h->magic = htole32(MIRROR_LOG_MAGIC);
+		h->version = htole32(MIRROR_LOG_VERSION);
+		h->nregions = htole64(mc->nregions);
+		memset(dirty, 0, sizeof(dirty));
+		bit_put(dirty, 0);
+		error = mirror_log_write(mc, mc->image, dirty);
+	}
 	if (error) {
 		mutex_enter(&mc->mtx);
 		mirror_log_fail(mc);
@@ -978,11 +938,8 @@ mirror_copy_next(struct mirror_config *mc, void *data)
 		for (region = first; region <= last; region++)
 			bit_put(mc->insync, region);
 		mc->nsynced += last - first + 1;
-		if (mc->nsynced == mc->nregions && !mc->initialized) {
+		if (mc->nsynced == mc->nregions)
 			mc->initialized = true;
-			if (mc->log != NULL)
-				mc->header_dirty = true;
-		}
 	}
 	mc->copy_first = MIRROR_NO_REGION;
 	mc->copy_last = 0;
@@ -1009,11 +966,6 @@ mirror_worker(void *arg)
 			TAILQ_REMOVE(&mc->retry, mr, entry);
 			mutex_exit(&mc->mtx);
 			mirror_read_issue(mr);
-			mutex_enter(&mc->mtx);
-		} else if (mc->header_dirty ||
-		    !TAILQ_EMPTY(&mc->unrecorded)) {
-			mutex_exit(&mc->mtx);
-			mirror_record(mc);
 			mutex_enter(&mc->mtx);
 		} else if (bufq_peek(mc->unmarked) != NULL) {
 			mutex_exit(&mc->mtx);
@@ -1121,13 +1073,9 @@ dm_target_mirror_init(dm_table_entry_t *table_en, int argc, char **argv)
 	bufq_alloc(&mc->held, "fcfs", 0);
 	bufq_alloc(&mc->unmarked, "fcfs", 0);
 	TAILQ_INIT(&mc->retry);
-	TAILQ_INIT(&mc->unrecorded);
 	mc->bitmap_size = howmany(mc->nregions, NBBY);
-	mc->marks_size = howmany(mc->nregions, MIRROR_LOG_BITS) *
-	    (size_t)MIRROR_LOG_BLOCK;
 	mc->insync = kmem_zalloc(mc->bitmap_size, KM_SLEEP);
 	mc->recent = kmem_zalloc(mc->bitmap_size, KM_SLEEP);
-	mc->marks = kmem_zalloc(mc->marks_size, KM_SLEEP);
 	mc->busy = kmem_zalloc(mc->nregions * sizeof(*mc->busy), KM_SLEEP);
 	if (nosync) {
 		memset(mc->insync, 0xff, mc->bitmap_size);
@@ -1146,7 +1094,14 @@ dm_target_mirror_init(dm_table_entry_t *table_en, int argc, char **argv)
 		dm_table_add_deps(table_en, mc->log);
 		numblks = mc->log->pdev_numsec *
 		    (mc->log->pdev_secsize / DEV_BSIZE);
-		if ((MIRROR_LOG_BLOCK + mc->marks_size) / DEV_BSIZE > numblks)
+		/* Not more than needed: lvm makes the device no larger. */
+		if (mc->log->pdev_secsize < DEV_BSIZE ||
+		    mc->log->pdev_secsize > MIRROR_LOG_BLOCK)
+			return EINVAL;
+		mc->image_size = roundup(MIRROR_LOG_BITS_OFFSET +
+		    mc->bitmap_size, mc->log->pdev_secsize);
+		mc->image = kmem_zalloc(mc->image_size, KM_SLEEP);
+		if (mc->image_size / DEV_BSIZE > numblks)
 			return EINVAL;
 	}
 	for (i = 0; i < nlegs; i++) {
@@ -1321,7 +1276,8 @@ dm_target_mirror_destroy(dm_table_entry_t *table_en)
 		bufq_free(mc->unmarked);
 		kmem_free(mc->insync, mc->bitmap_size);
 		kmem_free(mc->recent, mc->bitmap_size);
-		kmem_free(mc->marks, mc->marks_size);
+		if (mc->image != NULL)
+			kmem_free(mc->image, mc->image_size);
 		kmem_free(mc->busy, mc->nregions * sizeof(*mc->busy));
 		cv_destroy(&mc->cv);
 		mutex_destroy(&mc->mtx);

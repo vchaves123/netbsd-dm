@@ -10,7 +10,7 @@
 
 set -u
 
-TESTS="t_suspend t_mirror t_crash t_size t_fail t_refusing"
+TESTS="t_suspend t_mirror t_bitmap t_crash t_size t_fail t_refusing"
 LIST="
 suspend_leaks		t_suspend requests_wait	reads and writes done after 3 s
 never_wakes		t_suspend requests_wait	waited in vain for reads
@@ -35,6 +35,20 @@ past_end		t_mirror odd_sizes	/after1.model
 skips_last		t_mirror odd_sizes	lost, holds zeros|holds none of our data
 half_request		t_mirror odd_sizes	stale
 no_checks		t_mirror bad_tables	should have been refused
+own_place		t_bitmap new_one_of_lvm	what differs
+wrong_sense		t_bitmap new_one_of_lvm	holds none of our data|what differs
+highest_first		t_bitmap new_one_of_lvm	what differs
+wrong_sense		t_bitmap without_first_copy	were not copied: 'none'
+highest_first		t_bitmap half_a_copy	were not copied
+own_place		t_bitmap after_a_write	were not copied: 'none'
+ignores_log		t_bitmap after_a_write	were not copied: 'none'
+any_number		t_bitmap larger_volume	were not copied
+any_magic		t_bitmap something_else	were not copied
+no_old_version		t_bitmap old_version	waited in vain
+any_version		t_bitmap newer_version	waited in vain
+clears_rest		t_bitmap rest_is_kept	what differs
+log_late		t_bitmap marks	differ without a mark
+never_cleans		t_bitmap marks	what differs
 log_late		t_crash log_on_disk	holds write
 cleans_early		t_crash log_on_disk	holds write|stale
 never_cleans		t_crash log_on_disk	regions not copied again
