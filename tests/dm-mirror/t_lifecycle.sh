@@ -149,8 +149,8 @@ case_small_extents()
 	disks 3 200
 	lvm_ok vgchange -s 1k $VG
 	mirrored_lv lv0 128 2 0 1
-	is "KiB for the log" "$(lvm_out lvs --noheadings --units k \
-	    --nosuffix -o lv_size $VG/lv0_mlog | tr -d ' ')" 2.00
+	is "KiB for the log" "$(lvm_out lvs -a --noheadings --units k --nosuffix \
+	    -o lv_name,lv_size $VG | awk '/_mlog/ { print $2 }')" 2.00
 	created "lv0=0+1/2" 2
 }
 

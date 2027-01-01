@@ -1539,7 +1539,7 @@ runs "only one" "pass  t_plain .*" "3 PARTIAL: only 1 tests were run, .*" \
 runs "all of them, three times" "pass  t_suspend\.rump .*" \
     "0 PASS: all 19 tests 3 times" -r 3
 expect "each was run three times" \
-    "$(sort "$W/order" | uniq -c | awk '$1 == 3' | wc -l | tr -d ' ')" 17
+    "$(sort "$W/order" | uniq -c | awk '$1 == 3' | wc -l | tr -d ' ')" 19
 expect "a log for each round" "$(ls "$W"/work/run/t_plain.[123].log | wc -l |
     tr -d ' ')" 3
 runs "no rounds" "" "1 FAIL: not a number of rounds: '0'" -r 0 t_plain
