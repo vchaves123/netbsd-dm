@@ -71,10 +71,10 @@ case_in_use_not_removed()
 {
 	plan 6
 	in_use
-	dm_refused -w ".*[Bb]usy.*" remove v
+	dm_refused -w "$BUSY" remove v
 	io_goes_on v
 	dm suspend v
-	dm_refused -w ".*[Bb]usy.*" remove v
+	dm_refused -w "$BUSY" remove v
 	dm resume v
 	io_goes_on v
 	io_stop v

@@ -106,7 +106,7 @@ restart_with_old_disk()
 	machine_off
 	machine_on
 	ALSO="  WARNING: Inconsistent metadata found for VG $VG - updating to use"
-	ALSO="$ALSO version [0-9]+|  Removing PV /dev/rvnd0d? \(.*\) that no"
+	ALSO="$ALSO version [0-9]+|  Removing PV /dev/rccd0d? \(.*\) that no"
 	ALSO="$ALSO longer belongs to VG $VG"
 	system_start
 	ALSO=

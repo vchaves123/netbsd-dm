@@ -12,20 +12,55 @@ MOVE=$(dmname pvmove0)
 MiB=256
 REGIONS=$((MiB * 2))		# of 512 KiB, as lvm makes them
 
-# crash_during <command of lvm> [argument]...: some moments after its start.  It
-# leaves what is there afterwards in NOW.  (ok, twice)
+# lvm may have died while volumes were suspended.  With the power off nothing waits for
+# them, so let what is under way end.  The lower ones go first.
+nothing_is_suspended()
+{
+	local name
+
+	for name in $(dm_names | awk '{
+		n = /_(mimage_[0-9]+|mlog)$/ ? 1 : /_mimagetmp_|pvmove/ ? 2 : 3
+		print n, $0 }' | sort | cut -d " " -f 2); do
+		either -t 30 dmsetup resume "$name"
+	done
+}
+
+# crash_during [-c] <command of lvm> [argument]...: some moments after its start, or
+# with -c after the copy has begun.  It leaves what is there afterwards in NOW.  (ok,
+# twice)
 crash_during()
 {
+	local copy=
+
+	[ "$1" != -c ] || { copy=1; shift; }
 	io_start lv0 -e
 	lvm_start job "$@"
+	[ -z "$copy" ] || wait_for 60 "the copy to begin" copying "$LV0"
 	pause_random 2 25
 	power_off
 	finish_any job		# whatever has become of it
+	nothing_is_suspended
 	io_cut lv0
 	power_on
 	NOW=$(layout)
 	evidence "after the crash: $NOW"
 	io_right lv0
+}
+
+# lvm makes the log before the copy, and for a third copy a volume in between that
+# has no data.  After a crash the volume may be as it was, with one of these next to
+# it that belongs to none.  They can be removed.
+no_orphan_left()
+{
+	local orphan
+
+	case $NOW in
+	"lv0=0 lv0_mlog=2") orphan=lv0_mlog ;;
+	"lv0=0+1/2 ?lv0_mimagetmp_2") orphan=lv0_mimagetmp_2 ;;
+	*) return 0 ;;
+	esac
+	lvm_ok lvremove -f $VG/$orphan
+	NOW=$(layout)
 }
 
 # Six moves, each one interrupted.
@@ -58,7 +93,9 @@ case_pvmove()
 		io_stop lv0
 		copies_right lv0 1
 		if [ "$want" = "lv0=$to" ]; then
-			x=$from from=$to to=$x
+			x=$from
+			from=$to
+			to=$x
 		fi
 		round=$((round + 1))
 	done
@@ -77,6 +114,7 @@ case_second_copy()
 	lv_io lv0 $MiB
 	while [ $round -lt 3 ]; do
 		crash_during lvconvert -i 1 -m1 $V "$(pv 1)" "$(pv 2)"
+		no_orphan_left
 		one_of "layout" "$NOW" "lv0=0" "lv0=0+1/2"
 		io_start lv0
 		if [ "$NOW" = "lv0=0" ]; then
@@ -90,7 +128,8 @@ case_second_copy()
 		copies_right lv0 2
 		lvm_ok lvconvert -m0 $V "$(pv 1)"
 
-		crash_during lvconvert -i 1 -m1 $V "$(pv 1)" "$(pv 2)"
+		crash_during -c lvconvert -i 1 -m1 $V "$(pv 1)" "$(pv 2)"
+		no_orphan_left
 		one_of "layout" "$NOW" "lv0=0" "lv0=0+1/2"
 		io_start lv0
 		if [ "$NOW" != "lv0=0" ]; then
@@ -106,7 +145,8 @@ case_second_copy()
 	at_least "crashes with a new copy" $half 2
 }
 
-# A third copy is made on the disk that has the log.
+# A third copy is made on the disk that has the log, which lvm only does if it is told
+# to.  There is no fourth disk, as the one below all others needs the last vnd.
 case_third_copy()
 {
 	local round=0 half=0
@@ -119,12 +159,13 @@ case_third_copy()
 	in_sync "$LV0"
 	copies_right lv0 2
 	while [ $round -lt 3 ]; do
-		crash_during lvconvert -i 1 -m2 $V "$(pv 2)"
+		crash_during lvconvert -i 1 --alloc anywhere -m2 $V "$(pv 2)"
+		no_orphan_left
 		one_of "layout" "$NOW" "lv0=0+1/2" "lv0=0+1/2+2" "lv0=0+1+2/2"
 		io_start lv0
 		case $NOW in
 		"lv0=0+1/2")
-			lvm_ok lvconvert -i 1 -m2 $V "$(pv 2)" ;;
+			lvm_ok lvconvert -i 1 --alloc anywhere -m2 $V "$(pv 2)" ;;
 		"lv0=0+1/2+2")
 			half=$((half + 1))
 			lvm_ok -t 600 lvconvert -i 1 $V ;;

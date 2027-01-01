@@ -213,6 +213,7 @@ struct disk {
 	int fd;
 	uint64_t sectors;
 	bool dead;
+	bool stalled;				/* see log_header */
 	uint64_t bad, nbad;			/* neither reads nor writes */
 	uint64_t refuse, nrefuse;		/* no writes */
 };
@@ -249,6 +250,7 @@ struct mirror {
 	unsigned int failed;		/* legs that have missed something */
 	bool complete;			/* all was the same once */
 	bool log_failed, stop;
+	bool recording;			/* "failed" is not on the log yet */
 	pthread_t copier;
 };
 
@@ -371,9 +373,26 @@ log_write(struct mirror *m, const void *data, size_t len, uint64_t at)
 	return ok;
 }
 
+/*
+ * If the disk stalls, only this waits for it, and not the marks: here every write
+ * makes one, so that nothing would get as far as to need the header.
+ */
 static bool
 log_header(struct mirror *m)
 {
+	bool stalled;
+
+	for (;;) {
+		pthread_mutex_lock(&disk_lock);
+		stalled = m->t->log >= 0 && disk[m->t->log].stalled;
+		pthread_mutex_unlock(&disk_lock);
+		if (!stalled)
+			break;
+		m->recording = true;
+		pthread_cond_wait(&change, &lock);
+	}
+	m->recording = false;
+
 	const struct log_header h = { LOG_MAGIC, m->nregions, m->t->region,
 	    WRONG("forgets_failed") ? 0 : m->failed, m->complete };
 
@@ -528,6 +547,8 @@ mirror_write(struct mirror *m, uint8_t *data, uint64_t at, uint64_t n)
 		} else if (WRONG("tells_user"))
 			error = EIO;
 	}
+	while (m->recording && !WRONG("acks_unrecorded"))
+		pthread_cond_wait(&change, &lock);
 	for (r = first; r <= last; r++) {
 		if (WRONG("log_late") && m->same[r])
 			log_region(m, r, 0);
@@ -1022,10 +1043,12 @@ disk_command(char *args)
 	d = &disk[n];
 	pthread_mutex_lock(&disk_lock);
 	if (strcmp(what, "ok") == 0) {
-		d->dead = false;
+		d->dead = d->stalled = false;
 		d->nbad = d->nrefuse = 0;
 	} else if (strcmp(what, "dead") == 0)
 		d->dead = true;
+	else if (strcmp(what, "stall") == 0)
+		d->stalled = true;
 	else if (!number(&args, &first) || !number(&args, &count))
 		error = EINVAL;
 	else if (strcmp(what, "bad") == 0) {

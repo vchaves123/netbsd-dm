@@ -98,6 +98,16 @@ plan()
 	echo "$(($1))" >"$C/plan"
 }
 
+# So many more are to come, as luck was needed and there was none yet.
+plan_more()
+{
+	alive
+	[ -s "$C/plan" ] || fail "there is no plan yet"
+	note "$1 more checks"
+	echo "$(($(cat "$C/plan") + $1))" >"$C/plan.new"
+	mv "$C/plan.new" "$C/plan"
+}
+
 # One of them was made, and it went well.
 ok()
 {
@@ -490,11 +500,23 @@ new_messages()
 	awk '
 	FNR == NR { a[++n] = $0; next }
 	{ b[++m] = $0 }
+	# Is this what is left of that line?  The time in it does not count, as
+	# dmesg shows more of its digits if it does not see where it starts.
+	function rest_of(part, line) {
+		if (part == line)
+			return 1
+		if (part ~ /^[ 0-9.]*\] ?/) {
+			sub(/^[ 0-9.]*\] ?/, "", part)
+			sub(/^\[ *[0-9]+\.[0-9]+\] ?/, "", line)
+			return part == line
+		}
+		return length(part) < length(line) &&
+		    substr(line, length(line) - length(part) + 1) == part
+	}
 	END {
 		# The start of the buffer may be gone, in the middle of a line.
 		for (k = 0; k < n; k++) {
-			cut = length(a[k + 1]) - length(b[1])
-			if (n - k > m || substr(a[k + 1], cut + 1) != b[1])
+			if (n - k > m || !rest_of(b[1], a[k + 1]))
 				continue
 			for (i = 2; i <= n - k && a[k + i] == b[i]; i++)
 				;

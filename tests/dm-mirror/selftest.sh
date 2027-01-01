@@ -18,7 +18,7 @@ set -u
 
 LIB=$(cd "$(dirname "$0")" && pwd)
 export LIB
-PLANNED=419		# if one of them is lost, this does not pass
+PLANNED=443		# if one of them is lost, this does not pass
 made=0 bad=0
 
 # In the name of some processes, as another selftest.sh may have the same ones.
@@ -156,6 +156,22 @@ fails "no plan" "made 1 checks, but planned none" <<'END'
 END
 fails "nothing at all" "made 0 checks, but planned 0" <<'END'
 	plan 0
+END
+passes "a longer plan" 3 <<'END'
+	plan 1
+	ok one
+	plan_more 2
+	ok two
+	ok three
+END
+fails "a longer plan, but no more checks" "made 1 checks, but planned 3" <<'END'
+	plan 1
+	ok one
+	plan_more 2
+END
+fails "a longer plan without a plan" "there is no plan yet" <<'END'
+	plan_more 2
+	ok one
 END
 fails "a second plan" "planned twice" <<'END'
 	plan 1
@@ -927,29 +943,29 @@ read_by()
 
 echo '
   lv0|lv0_mlog|mirror|0|409600|lv0_mimage_0(0),lv0_mimage_1(0)
-  [lv0_mimage_0]||linear|0|409600|/dev/rvnd0d(0)
-  [lv0_mimage_1]||linear|0|204800|/dev/rvnd1d(7)
-  [lv0_mimage_1]||linear|25|204800|/dev/rvnd2d(0)
-  [lv0_mlog]||linear|0|8192|/dev/rvnd3(50)
-  lv1||linear|0|204800|/dev/rvnd0d(50)
-  lv1||linear|25|204800|/dev/rvnd0d(90)
-  lv2||striped|0|409600|/dev/rvnd0d(75),/dev/rvnd1d(75)' >"$W/lvs"
+  [lv0_mimage_0]||linear|0|409600|/dev/rccd0d(0)
+  [lv0_mimage_1]||linear|0|204800|/dev/rccd1d(7)
+  [lv0_mimage_1]||linear|25|204800|/dev/rccd2d(0)
+  [lv0_mlog]||linear|0|8192|/dev/rccd3(50)
+  lv1||linear|0|204800|/dev/rccd0d(50)
+  lv1||linear|25|204800|/dev/rccd0d(90)
+  lv2||striped|0|409600|/dev/rccd0d(75),/dev/rccd1d(75)' >"$W/lvs"
 expect "a mirror, pieces and stripes" "$(read_by layout_words <"$W/lvs")" \
     'lv0=0\+1,2/3 lv1=0 lv2=0:1;'
 echo '
   lv0|pvmove0_mlog|linear|0|409600|pvmove0(0)
   lv1||linear|0|8192|unknown device(5)
-  [pvmove0]||mirror|0|409600|/dev/rvnd0d(0),/dev/rvnd1d(0)
-  [lv7_mimage_1]||linear|0|409600|/dev/rvnd2d(0)' | sed 's/pvmove0_mlog//' \
+  [pvmove0]||mirror|0|409600|/dev/rccd0d(0),/dev/rccd1d(0)
+  [lv7_mimage_1]||linear|0|409600|/dev/rccd2d(0)' | sed 's/pvmove0_mlog//' \
     >"$W/lvs2"
 expect "a move, a missing disk, an orphan" \
     "$(read_by layout_words <"$W/lvs2")" 'lv0=0\+1 lv1=\? \?lv7_mimage_1;'
 expect "no volume at all" "$(read_by layout_words </dev/null)" ';'
 starts='  8192
-  /dev/rvnd0d|384
-  /dev/rvnd1d|384
-  /dev/rvnd2d|2048
-  /dev/rvnd3d|384'
+  /dev/rccd0d|384
+  /dev/rccd1d|384
+  /dev/rccd2d|2048
+  /dev/rccd3d|384'
 expect "the pieces of a mirror" "$({ echo "$starts"; cat "$W/lvs"; } |
     read_by piece_words lv0)" '1 0 409600 0 384;2 0 204800 1 57728;2 204800 204800 2 2048;'
 expect "the pieces of a plain volume" "$({ echo "$starts"; cat "$W/lvs"; } |
@@ -994,6 +1010,15 @@ expect "the start of the buffer is gone" \
 printf '%s\n' '[ 7.0] y' '[ 8.0] z' >"$W/after"
 expect "all of it is gone" "$(read_by new_messages "$W/before" "$W/after")" \
     'status 3;'
+printf '%s\n' '[ 1.0] a' '[ 20.123456] b' '[ 30.123456] c' >"$W/before"
+for f in '0.1234567] b' '4567] b' '] b' ' b' 'b'; do
+	printf '%s\n' "$f" '[ 30.123456] c' '[ 40.123456] d' >"$W/after"
+	expect "the buffer starts with '$f'" \
+	    "$(read_by new_messages "$W/before" "$W/after")" 'd;'
+done
+printf '%s\n' '0.1234567] x' '[ 30.123456] c' >"$W/after"
+expect "the buffer starts with another message" \
+    "$(read_by new_messages "$W/before" "$W/after")" 'status 3;'
 printf '%s\n' '[ 1.0] a' '[ 3.0] a' '[ 1.0] a' >"$W/after"
 printf '%s\n' '[ 1.0] a' >"$W/before"
 expect "messages that repeat" "$(read_by new_messages "$W/before" \
@@ -1026,13 +1051,13 @@ chmod +x "$W/says"
 mkdir "$W/tell"
 cat >"$W/tell/segments" <<'END'
   lv0|lv0_mlog|mirror|0|2048|lv0_mimage_0(0),lv0_mimage_1(0)
-  [lv0_mimage_0]||linear|0|2048|/dev/rvnd0d(3)
-  [lv0_mimage_1]||linear|0|1280|/dev/rvnd1d(7)
-  [lv0_mimage_1]||linear|10|768|/dev/rvnd2d(0)
-  [lv0_mlog]||linear|0|128|/dev/rvnd2d(50)
+  [lv0_mimage_0]||linear|0|2048|/dev/rccd0d(3)
+  [lv0_mimage_1]||linear|0|1280|/dev/rccd1d(7)
+  [lv0_mimage_1]||linear|10|768|/dev/rccd2d(0)
+  [lv0_mlog]||linear|0|128|/dev/rccd2d(50)
 END
 echo '  128' >"$W/tell/extent"
-printf '  /dev/rvnd%dd|%d\n' 0 384 1 384 2 2048 >"$W/tell/starts"
+printf '  /dev/rccd%dd|%d\n' 0 384 1 384 2 2048 >"$W/tell/starts"
 printf '  %s\n' lv0 '[lv0_mimage_0]' '[lv0_mimage_1]' '[lv0_mlog]' \
     >"$W/tell/names"
 printf '%s L--w\n' disk7 dmtest-lv0 dmtest-lv0_mimage_0 dmtest-lv0_mimage_1 \
@@ -1118,20 +1143,20 @@ fails "a copy that is somewhere else" \
     "'iocheck verify .*/disk1 .* wrong: sector 0 holds sector 128" <<'END'
 	plan 3
 	told
-	change segments 's/rvnd1d(7)/rvnd1d(8)/'
+	change segments 's/rccd1d(7)/rccd1d(8)/'
 	copies_right lv0 2
 END
 fails "a copy that is too short" \
     "sectors of copy 2 of lv0: '1280', not '2048'" <<'END'
 	plan 3
 	told
-	change segments '/rvnd2d(0)/d'
+	change segments '/rccd2d(0)/d'
 	copies_right lv0 2
 END
 fails "one copy instead of two" "copies of lv0: '1', not '2'" <<'END'
 	plan 3
 	told
-	tell segments '  lv0||linear|0|2048|/dev/rvnd0d(3)'
+	tell segments '  lv0||linear|0|2048|/dev/rccd0d(3)'
 	copies_right lv0 2
 END
 fails "two copies instead of one" "copies of lv0: '2', not '1'" <<'END'
@@ -1142,7 +1167,7 @@ END
 fails "a copy on a disk that is not there" "cannot tell where lv0 is" <<'END'
 	plan 3
 	told
-	change segments 's,/dev/rvnd1d,unknown device,'
+	change segments 's,/dev/rccd1d,unknown device,'
 	copies_right lv0 2
 END
 passes "an old copy that is given up" 3 <<'END'
@@ -1207,7 +1232,7 @@ END
 passes "where a volume starts" 1 <<'END'
 	plan 1
 	told
-	tell segments '  lv0||linear|0|2048|/dev/rvnd0d(3)'
+	tell segments '  lv0||linear|0|2048|/dev/rccd0d(3)'
 	is start "$(start_on_disk lv0)" 768
 	seen
 END
@@ -1296,7 +1321,7 @@ passes "lvm says what it should" 1 <<'END'
 END
 for f in 'Something is odd' 'Internal error: something' \
     'Volume group "dmtest" successfully created' \
-    '/dev/rvnd1d: read failed after 0 of 2048 at 0: Device not configured'; do
+    '/dev/rccd1d: read failed after 0 of 2048 at 0: Device not configured'; do
 	fails "lvm says: $f" "'lvm lvconvert -m1 dmtest/lv0' said: +$f" <<END
 	plan 1
 	told
@@ -1318,18 +1343,29 @@ END
 passes "a disk is missing, and lvm says so" 1 <<'END'
 	plan 1
 	told
-	tell lvconvert.err "  /dev/rvnd1d: read failed after 0 of 2048 at 0: \
+	tell lvconvert.err "  /dev/rccd1d: read failed after 0 of 2048 at 0: \
 Device not configured"
 	missing_disk
 	lvm_ok lvconvert -m1 $VG/lv0
 	ok done
 	seen
 END
-fails "a disk is missing for ever" "'lvm lvconvert .*' said: .*rvnd1d.*" <<'END'
+fails "a disk is missing for ever" \
+    "'lvm lvconvert .*' said: +Couldn't find device .*" <<'END'
 	plan 1
 	told
-	tell lvconvert.err "  /dev/rvnd1d: read failed after 0 of 2048 at 0: \
-Device not configured"
+	tell lvconvert.err "  Couldn't find device with uuid 'abc'."
+	missing_disk
+	forget_lost_disks
+	lvm_ok lvconvert -m1 $VG/lv0
+	ok done
+	seen
+END
+passes "a dead disk is no longer in the group" 1 <<'END'
+	plan 1
+	told
+	tell lvconvert.err "  /dev/rccd1d: read failed after 0 of 2048 at 0: \
+Input/output error"
 	missing_disk
 	forget_lost_disks
 	lvm_ok lvconvert -m1 $VG/lv0
@@ -1500,6 +1536,26 @@ expect "what was tested" "$(cut -d ' ' -f 3 "$W/work/run/sources" |
 sys/modules/dm/Makefile sys/rump/dev/lib/libdm/b.h "
 runs "only one" "pass  t_plain .*" "3 PARTIAL: only 1 tests were run, .*" \
     t_plain
+runs "all of them, three times" "pass  t_suspend\.rump .*" \
+    "0 PASS: all 17 tests 3 times" -r 3
+expect "each was run three times" \
+    "$(sort "$W/order" | uniq -c | awk '$1 == 3' | wc -l | tr -d ' ')" 17
+expect "a log for each round" "$(ls "$W"/work/run/t_plain.[123].log | wc -l |
+    tr -d ' ')" 3
+runs "no rounds" "" "1 FAIL: not a number of rounds: '0'" -r 0 t_plain
+# It fails in the second round only.
+{
+	echo 'echo x >>"$W/times"; mkdir -p "$WORK/t_plain"'
+	echo 'wc -l <"$W/times" >"$WORK/t_plain/which"'
+	echo '[ $(wc -l <"$W/times") != 2 ] || echo "FAIL  a (1 checks made): luck"'
+	cat "$W/good.sh"
+} >"$P"
+runs "a test that fails once in three times" "pass  t_plain .*" \
+    "1 FAIL:  t_plain" -r 3 t_plain
+expect "the round that failed" "$(grep '^FAIL ' "$W/out")" \
+    "FAIL  t_plain  *a \(1 checks made\): luck; see .*/t_plain\.2\.log"
+expect "what it left" "$(cat "$W"/work/run/kept/*/which | tr -d ' \n')" 2
+cp "$W/good.sh" "$P"
 SOURCES=$W/nothing
 runs "nobody knows what was tested" "" "1 FAIL: cannot tell what is tested: .*" \
     t_plain
@@ -1527,7 +1583,7 @@ echo 'kill -9 $(ps -o ppid= -p $PPID)' >"$P"
 runs "nothing is known about it" "" "1 FAIL:  t_plain" t_plain
 
 # Two that wait for each other, or for ever.
-for t in plain:size size:plain; do
+for t in plain:suspend suspend:plain; do
 	{
 		echo "me=${t%:*} other=${t#*:}"
 		cat <<'END'
@@ -1546,28 +1602,28 @@ END
 		cat "$W/good.sh"
 	} >"$W/lib/t_${t%:*}.sh"
 done
-runs "two at the same time" "pass  t_size\.rump .*" \
-    "3 PARTIAL: only 2 tests were run, and passed" t_plain t_size.rump
-rm "$W/plain.on" "$W/size.on"
+runs "two at the same time" "pass  t_suspend\.rump .*" \
+    "3 PARTIAL: only 2 tests were run, and passed" t_plain t_suspend.rump
+rm "$W/plain.on" "$W/suspend.on"
 {
-	while [ ! -e "$W/plain.on" ] || [ ! -e "$W/size.on" ]; do
+	while [ ! -e "$W/plain.on" ] || [ ! -e "$W/suspend.on" ]; do
 		sleep 0.1
 	done
 	kill -INT -- "-$(cat "$W/pid")"
 } &
 export LONG=1
-runs "a Ctrl-C" "FAIL  t_size\.rump  *interrupted; .*" "1 FAIL: interrupted" \
-    t_plain t_size.rump t_boot
+runs "a Ctrl-C" "FAIL  t_suspend\.rump  *interrupted; .*" "1 FAIL: interrupted" \
+    t_plain t_suspend.rump t_boot
 unset LONG
 wait $!
 expect "both have cleaned up, once" "$(sort "$W/cleaned" | tr '\n' ' ')" \
-    "plain size "
+    "plain suspend "
 expect "no other one has begun" "$(grep -c boot "$W/order")" 0
 holds "$W/work/run/lock"
 runs "run.sh twice" "" "1 FAIL: run.sh is running already in .*" t_plain
 lets_go
 cp "$W/good.sh" "$W/lib/t_plain.sh"
-cp "$W/good.sh" "$W/lib/t_size.sh"
+cp "$W/good.sh" "$W/lib/t_suspend.sh"
 echo 'echo "FAIL selftest"; exit 1' >"$W/lib/selftest.sh"
 runs "tests that cannot be trusted" "" "1 FAIL: selftest.sh has not passed, .*"
 runs "nor later" "" "1 FAIL: selftest.sh has not passed, .*"

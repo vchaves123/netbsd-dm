@@ -1,9 +1,14 @@
 # lvmenv.sh: logical volumes in the running kernel.  Sourced by the tests.
 #
-# The physical volumes are vnd0 to vnd3, all in the volume group dmtest, and lvm
-# sees nothing else.  The logical volumes are lv0, lv1 and so on, and this is
-# also how the functions of io.sh know them.  The functions that make one check
-# of the plan say so with "ok".
+# The physical volumes are ccd0 to ccd3, all in the volume group dmtest, and lvm
+# sees nothing else.  Each ccd has one component, the linear device diskN of
+# kernelenv.sh, so a disk can fail in the middle of everything without taking a
+# vnd away by force, which NetBSD does not always survive.  The ccd is there
+# because lvm cannot use a disk whose name is as long as /dev/mapper/disk0.
+#
+# The logical volumes are lv0, lv1 and so on, and this is also how the functions
+# of io.sh know them.  The functions that make one check of the plan say so with
+# "ok".
 #
 #	disks <n> <MiB> [<at>]	new physical volumes, 0 to n-1; if the last one is
 #				given, disk 0 refuses all writes to the MiB
@@ -27,6 +32,11 @@ VG=dmtest
 env_begin()
 {
 	kernel_may 'Error target init function called!!'
+	kernel_may 'Stripe target (init function called!!|chunk size .*|device name .*)'
+	kernel_may 'ccd[0-9]: Concatenating 1 components'
+	kernel_may 'ccd[0-9]: /dev/mapper/disk[0-9] \([0-9]+ blocks\)'
+	kernel_may 'ccd[0-9]: total [0-9]+ blocks'
+	kernel_may 'ccd[0-9]: detached'
 	export LVM_SYSTEM_DIR="$C/etc"
 	mkdir "$C/etc" "$C/mnt"
 	printf 'y\ny\ny\ny\ny\ny\ny\ny\n' >"$C/yes"
@@ -35,9 +45,15 @@ env_begin()
 	TRAY=
 }
 
+complaints_allowed()
+{
+	mirror_complaints_allowed
+	kernel_may 'ccd[0-9]: error [0-9]+ on component 0'
+}
+
 pv()
 {
-	echo "/dev/rvnd${1}d"
+	echo "/dev/rccd${1}d"
 }
 
 raw()
@@ -56,7 +72,7 @@ dmname()
 
 lvm_says()
 {
-	local lv='lv[0-9]' pv='/dev/rvnd[0-9]d?' says= size='[0-9.]+ [KMGT]i?B'
+	local lv='lv[0-9]' pv='/dev/rccd[0-9]d?' says= size='[0-9.]+ [KMGT]i?B'
 	local vglv="$VG/lv[0-9]"
 
 	case $1 in
@@ -87,7 +103,7 @@ lvm_says()
 			says="$says Don't read what you didn't write!" ;;
 		esac ;;
 	lvremove)
-		says="Logical volume \"$lv\" successfully removed" ;;
+		says="Logical volume \"$lv(_mlog|_mimagetmp_2)?\" successfully removed" ;;
 	lvrename)
 		says="Renamed \"$lv\" to \"$lv\" in volume group \"$VG\"" ;;
 	lvchange)
@@ -96,11 +112,12 @@ lvm_says()
 		says="Extending [0-9]+ mirror images\."
 		says="$says|(Extend|Reduc)ing logical volume $lv to $size"
 		says="$says|Logical volume $lv successfully resized"
+		says="$says|Using stripesize of last segment $size"
 		says="$says|WARNING: Reducing active( and open)? logical volume"
 		says="$says to $size|THIS MAY DESTROY YOUR DATA"
 		says="$says \(filesystem etc\.\)" ;;
 	lvconvert)
-		says="$lv: Converted: [0-9.]+%"
+		says="($VG/)?$lv: Converted: [0-9.]+%"
 		says="$says|Logical volume $lv converted\." ;;
 	pvmove)
 		says="$pv: Moved: [0-9.]+%"
@@ -114,11 +131,14 @@ lvm_says()
 	echo " *($says)${ALSO:+|$ALSO}"
 }
 
+# What lvm says of a disk that cannot be read.
+_UNREADABLE="  /dev/rccd[0-9]d?: (read|write) failed after 0 of [0-9]+ at"
+_UNREADABLE="$_UNREADABLE [0-9]+: (Device not configured|Input/output error)"
+
 # From now on a disk is missing, and every command may say so.
 missing_disk()
 {
-	ALSO="  /dev/rvnd[0-9]d?: (read|write) failed after 0 of [0-9]+ at"
-	ALSO="$ALSO [0-9]+: (Device not configured|Input/output error)"
+	ALSO="$_UNREADABLE"
 	ALSO="$ALSO|  Couldn't find device with uuid '[^']*'\."
 }
 
@@ -183,9 +203,26 @@ lvm_idle()
 
 only_our_disks()
 {
-	printf 'devices {\n\tfilter = [ "a|^/dev/rvnd[0-%d]d$|", "r|.*|" ]\n' \
+	printf 'devices {\n\tfilter = [ "a|^/dev/rccd[0-%d]d$|", "r|.*|" ]\n' \
 	    $((DISKS - 1)) >"$C/etc/lvm.conf"
 	printf '\twrite_cache_state = 0\n}\n' >>"$C/etc/lvm.conf"
+}
+
+# plug_in <n>, unplug <n>: what is between vnd <n> and lvm.
+plug_in()
+{
+	_volume "disk$1" "$(_whole "$1")"
+	cmd ccdconfig "ccd$1" 0 none "/dev/mapper/disk$1"
+	: >"$C/ccd$1"
+}
+
+unplug()
+{
+	[ -e "$C/ccd$1" ] || return 0
+	cmd ccdconfig -u "ccd$1"
+	rm "$C/ccd$1"
+	vol_gone "disk$1"
+	cmd vnconfig -u "vnd$1"
 }
 
 _group()
@@ -194,6 +231,7 @@ _group()
 
 	only_our_disks
 	while [ $i -lt $DISKS ]; do
+		plug_in $i
 		all="$all $(pv $i)"
 		i=$((i + 1))
 	done
@@ -221,12 +259,14 @@ tray_disks()
 	_group
 }
 
+# From this moment on it gives errors.
 pull()
 {
-	cmd vnconfig -F -u "vnd$1"
+	disk_fails "$1"
 	lose "$1"
 }
 
+# It will not be there when the machine is started.
 lose()
 {
 	PULLED="$PULLED $1"
@@ -236,13 +276,14 @@ lose()
 # (ok)
 is_gone()
 {
-	is "disk $1" "$(out vnconfig -l "vnd$1")" "vnd$1: not in use"
+	refused -w '.*Device not configured.*' $_read_disk "if=$(pv "$1")"
 }
 
-# The volume group has no longer anything to do with the disks that are missing.
+# The volume group has no longer anything to do with the disks that are missing.  But
+# the machine still has them, and lvm tries to read every disk.
 forget_lost_disks()
 {
-	ALSO=
+	ALSO="$_UNREADABLE"
 }
 
 is_pulled()
@@ -257,7 +298,12 @@ plug()
 {
 	local n left=
 
-	cmd vnconfig "vnd$1" "$(cat "$C/vnd$1")"
+	if [ -e "$C/ccd$1" ]; then
+		disk_is_back "$1"
+	else
+		cmd vnconfig "vnd$1" "$(cat "$C/vnd$1")"
+		plug_in "$1"
+	fi
 	for n in $PULLED; do
 		[ "$n" = "$1" ] || left="$left $n"
 	done
@@ -265,17 +311,25 @@ plug()
 	[ -n "$left" ] || ALSO=
 }
 
-# Everything has to come off in the end, without force.
+# Everything has to come off in the end, without force.  lvm does not remove a
+# group that misses a disk, so that one has to be back.
 env_finish()
 {
 	local i=0
 
 	[ -n "${DISKS:-}" ] || return 0
 	lvm_idle
+	if [ "${ALSO#*find device with uuid}" != "$ALSO" ]; then
+		machine_off
+		PULLED= ALSO=
+		machine_on
+	fi
 	lvm_ok vgremove -f $VG
+	# lvm leaves the links of volumes that were never started.
+	remove_group_dir || fail "/dev/$VG cannot be removed"
 	is_no_volume_left
 	while [ $i -lt $DISKS ]; do
-		is_pulled "$i" || cmd vnconfig -u "vnd$i"
+		unplug "$i"
 		i=$((i + 1))
 	done
 	[ -z "$TRAY" ] || tray_gone
@@ -300,9 +354,17 @@ power_off()
 	tray_off
 }
 
+#
+# lvm writes what it knows to one disk after the other, so a crash may come in
+# between.  Then it repairs that, and says so.
 power_on()
 {
-	restart
+	machine_off
+	machine_on
+	ALSO="  WARNING: Inconsistent metadata found for VG $VG - updating to use"
+	ALSO="$ALSO version [0-9]+"
+	system_start
+	ALSO=
 }
 
 restart()
@@ -327,7 +389,7 @@ machine_off()
 	done
 	is_no_volume_left
 	while [ $i -lt $DISKS ]; do
-		is_pulled "$i" || cmd vnconfig -u "vnd$i"
+		unplug "$i"
 		i=$((i + 1))
 	done
 }
@@ -338,8 +400,10 @@ machine_on()
 
 	[ -z "$TRAY" ] || tray_is_whole
 	while [ $i -lt $DISKS ]; do
-		is_pulled "$i" ||
-		    cmd vnconfig "vnd$i" "$(cat "$C/vnd$i")"
+		if ! is_pulled "$i"; then
+			cmd vnconfig "vnd$i" "$(cat "$C/vnd$i")"
+			plug_in "$i"
+		fi
 		i=$((i + 1))
 	done
 }
@@ -451,7 +515,7 @@ _layout_awk='
 		areas[name, n] = $6
 	}
 	function disk(dev) {
-		if (dev !~ /^\/dev\/rvnd[0-9]d?(\([0-9]+\))?$/)
+		if (dev !~ /^\/dev\/rccd[0-9]d?(\([0-9]+\))?$/)
 			return "?"
 		return substr(dev, 10, 1)
 	}

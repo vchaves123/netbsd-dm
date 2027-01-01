@@ -81,6 +81,11 @@ disk_fails()
 	cmd fakedm disk "$1" dead
 }
 
+disk_stalls()
+{
+	cmd fakedm disk "$1" stall
+}
+
 disk_has_bad_sectors()
 {
 	cmd fakedm disk "$1" bad "$2" "$3"

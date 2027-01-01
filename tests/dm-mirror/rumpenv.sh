@@ -17,6 +17,7 @@ DM="$HIJACK,sysctl=yes dmsetup"
 
 # libdm looks for the majors of the driver with sysctl, which finds none here.
 NOISE='sysctlbyname failed'
+BUSY='.*([Bb]usy|errno (16|0)).*'	# the number of the error is lost here
 HALT=rump.halt
 
 env_check()

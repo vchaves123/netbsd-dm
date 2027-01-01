@@ -224,6 +224,7 @@ case_bad_tables()
 	local table d0 d1
 
 	plan 18
+	kernel_may 'dm mirror: unsupported log type nonsense'
 	in_use 2
 	table=$(dm_out table v)
 	d0=$(dev 0) d1=$(dev 1)

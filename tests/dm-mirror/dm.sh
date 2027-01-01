@@ -161,6 +161,13 @@ copied_all()
 	[ "$2" -gt 0 ] && [ "$1" = "$2" ]
 }
 
+copying()
+{
+	exists "$1" || return 1
+	set -- $(mirror_state "$1")
+	[ "$1" -lt "$2" ]
+}
+
 # Nothing more will be copied: all of it was, or a leg has failed.
 copy_over()
 {
@@ -297,10 +304,15 @@ scribble()
 
 # The kernel messages about disks that fail.  Whether there are any is up to the
 # test: see kernel_must.
-complaints_allowed()
+mirror_complaints_allowed()
 {
 	kernel_may 'dm mirror: (log device )?[0-9:]+ failed'
 	kernel_may 'dm mirror: (read|write) error on [0-9:]+(, copy stopped)?'
+}
+
+complaints_allowed()
+{
+	mirror_complaints_allowed
 }
 
 # Nobody can repair what nobody knows of.

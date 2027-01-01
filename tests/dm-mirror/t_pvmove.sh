@@ -109,7 +109,8 @@ case_pieces()
 	lv_io lv2 64
 	io_start lv2
 	lvm_ok -t 600 pvmove -i 1 "$(pv 0)" "$(pv 2)"
-	vg_is "lv0=2 lv1=2 lv2=2:1"
+	# lvm decides on which disk the first stripe is.
+	vg_is "lv0=2 lv1=2 lv2=2:1" "lv0=2 lv1=2 lv2=1:2"
 	for lv in lv0 lv1 lv2; do
 		io_goes_on $lv
 		io_stop $lv
@@ -220,13 +221,13 @@ case_refused()
 {
 	plan 18
 	disks 3 200
-	linear_lv lv0 150 0
+	linear_lv lv0 152 0
 	linear_lv lv1 100 1
-	lv_io lv0 150
+	lv_io lv0 152
 	lv_io lv1 100
 	io_start lv0
 	io_start lv1
-	lvm_refused "Insufficient suitable allocatable extents .*" \
+	lvm_refused "Insufficient (suitable allocatable extents|free space:) .*" \
 	    pvmove -i 1 "$(pv 0)" "$(pv 1)"
 	lvm_refused "No extents available for allocation" \
 	    pvmove -i 1 "$(pv 0)" "$(pv 0)"

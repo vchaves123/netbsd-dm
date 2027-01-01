@@ -208,6 +208,7 @@ case_third_copy_goes_on()
 	lvm_ok lvconvert -i 1 -m1 $V "$(pv 1)" "$(pv 3)"
 	became "lv0=0+1/3" 2
 	lvm_start convert lvconvert -i 1 -m2 $V "$(pv 2)"
+	wait_for 60 "another copy to begin" copying "$LV0"
 	half_way "$LV0"
 	pause 1.3		# it looks once a second, so now it is asleep
 	cut_short convert KILL
@@ -225,6 +226,7 @@ case_third_copy_given_up()
 	lvm_ok lvconvert -i 1 -m1 $V "$(pv 1)" "$(pv 3)"
 	became "lv0=0+1/3" 2
 	lvm_start convert lvconvert -i 1 -m2 $V "$(pv 2)"
+	wait_for 60 "another copy to begin" copying "$LV0"
 	half_way "$LV0"
 	pause 1.3
 	cut_short convert KILL
@@ -257,15 +259,15 @@ case_refused()
 {
 	plan 18
 	disks 3 400
-	linear_lv lv0 150 0
+	linear_lv lv0 152 0
 	linear_lv lv1 300 1
 	lvm_ok lvcreate -i 2 -I 64 -L 32M -n lv2 $VG "$(pv 1)" "$(pv 2)"
-	lv_io lv0 150
+	lv_io lv0 152
 	io_start lv0
 	# There is room, but on the disk of the first copy; then there is none.
-	lvm_refused "Insufficient suitable allocatable extents .*" \
+	lvm_refused "Insufficient (suitable allocatable extents|free space:) .*" \
 	    lvconvert -m1 --mirrorlog core $V "$(pv 0)"
-	lvm_refused "Insufficient suitable allocatable extents .*" \
+	lvm_refused "Insufficient (suitable allocatable extents|free space:) .*" \
 	    lvconvert -m1 --mirrorlog core $V "$(pv 1)"
 	# Neither for the log, nor for so many copies.
 	lvm_refused "Not enough PVs with free space .*" \
@@ -277,9 +279,9 @@ case_refused()
 	    lvconvert -m1 --mirrorlog nonsense $V
 	lvm_refused 'Logical volume "lv7" not found in volume group .*' \
 	    lvconvert -m1 $VG/lv7
-	lvm_refused "Can't convert striped segment with multiple areas .*" \
+	lvm_refused "Mirrors of striped volumes are not yet supported\\." \
 	    lvconvert -m1 --mirrorlog core $VG/lv2 "$(pv 0)"
-	vg_is "lv0=0 lv1=1 lv2=1:2"
+	vg_is "lv0=0 lv1=1 lv2=2:1"
 	io_goes_on lv0
 	io_stop lv0
 	copies_right lv0 1

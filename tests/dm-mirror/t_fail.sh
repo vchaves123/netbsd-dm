@@ -211,6 +211,34 @@ case_log_dies_before_a_crash()
 	done
 }
 
+# The first copy dies while the log takes its time, so nobody can write down yet
+# which copy is the good one, and then the power fails.  By then no write may have
+# been acknowledged that is on the other copy only: after the restart the log says
+# that both are good.  Few regions are in use, so that all of them are marked and
+# the log is needed for nothing else.
+case_first_copy_dies_before_it_is_recorded()
+{
+	plan 8
+	complaint_wanted
+	disks 3 80
+	new_log
+	TABLE=$(mirror $N $LOG $REGION $A $B)
+	vol v "$TABLE"
+	io_new v "$(node v)" $((4 * REGION))
+	in_sync v
+	io_start v -e
+	pause 1
+	disk_stalls $LOG
+	disk_fails 0
+	pause 3
+	power_off
+	io_cut v
+	power_on
+	vol v "$TABLE"
+	io_right v
+	usable
+}
+
 # together <disk>...: they fail at the same time, such as when they share a cable,
 # and come back together.
 together()
@@ -477,7 +505,8 @@ case_bad_sector_after_a_crash()
 
 cases first_copy_dies second_copy_dies second_copy_dies_log_in_memory \
     first_copy_dies_log_in_memory two_of_three_die log_dies \
-    log_dies_before_a_crash log_and_first_copy_die first_copy_and_log_die \
+    log_dies_before_a_crash first_copy_dies_before_it_is_recorded \
+    log_and_first_copy_die first_copy_and_log_die \
     second_copy_and_log_die both_copies_die all_disks_die \
     log_and_first_copy_then_the_power first_copy_and_log_then_the_power \
     second_copy_and_log_then_the_power both_copies_then_the_power \

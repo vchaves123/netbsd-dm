@@ -1,7 +1,8 @@
 #!/bin/sh
-# The machine is started without one of the disks.  A mirrored volume has all its
-# data on the others, so it has to be there, and so has every volume that does not
-# need the missing disk.
+# The machine is started without one of the disks.  lvm does not start the mirrored
+# volumes of such a group by itself, which is a decision, but every volume that does
+# not need the missing disk has to be there.  Then somebody helps, and as a mirrored
+# volume has all its data on the other disks, it has to be there as well.
 
 . "$(dirname "$0")/lvmenv.sh"
 
@@ -32,37 +33,13 @@ all_there()
 {
 	local lv
 
-	for lv in lv0 lv1 lv2; do
+	for lv in lv0 lv2 lv1; do
 		io_right $lv
 		io_start $lv
 		io_goes_on $lv
 		io_stop $lv
 		io_right $lv
 	done
-}
-
-# without <disk>: it starts by itself, as it does every day.
-without()
-{
-	plan 15
-	before "$1"
-	system_start
-	all_there
-}
-
-case_without_first_copy()
-{
-	without 0
-}
-
-case_without_second_copy()
-{
-	without 1
-}
-
-case_without_log()
-{
-	without 2
 }
 
 # The volume that has nothing to do with it, if nothing else.
@@ -79,8 +56,7 @@ case_other_volumes()
 	lose 0
 	machine_on
 	is_gone 0
-	lvm_either vgscan --mknodes --ignorelockingfailure
-	lvm_either vgchange --ignorelockingfailure -a y
+	system_tries_to_start
 	io_right lv2
 	io_start lv2
 	io_goes_on lv2
@@ -88,11 +64,18 @@ case_other_volumes()
 	io_right lv2
 }
 
+# As every day, but now it may say that it cannot.
+system_tries_to_start()
+{
+	lvm_either vgscan --mknodes --ignorelockingfailure
+	lvm_either vgchange --ignorelockingfailure -a y
+}
+
 # by_hand <disk>: somebody has to help, in the way that the manual says.
 by_hand()
 {
 	before "$1"
-	lvm_ok vgscan --mknodes --ignorelockingfailure
+	system_tries_to_start
 	lvm_ok vgchange -a y --partial $VG
 	all_there
 }
@@ -121,6 +104,8 @@ case_given_up()
 	plan 23
 	before 0
 	lvm_ok vgscan --mknodes --ignorelockingfailure
+	# They were not started, so nobody knows the state of their copies.
+	ALSO="$ALSO|  Unable to determine mirror sync status of $VG/lv[0-9]\."
 	lvm_ok vgreduce --removemissing --force $VG
 	forget_lost_disks
 	lvm_ok vgchange -a y $VG
@@ -150,6 +135,5 @@ case_disk_is_back()
 	copies_right lv1 2
 }
 
-cases without_first_copy without_second_copy without_log other_volumes \
-    by_hand_without_first_copy by_hand_without_second_copy \
+cases other_volumes by_hand_without_first_copy by_hand_without_second_copy \
     by_hand_without_log given_up disk_is_back

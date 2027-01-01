@@ -1,8 +1,9 @@
 #!/bin/sh
-# Mirrors that are large, or have a lot of regions.  The disks are files with
-# holes, so this runs in a rump kernel only.
+# Mirrors that are large, or have a lot of regions.  The large disks are files with
+# holes.  They do not work in a rump kernel, which knows the size of a disk in 32
+# bits only.
 
-. "$(dirname "$0")/${ON:-rump}env.sh"
+. "$(dirname "$0")/${ON:-kernel}env.sh"
 
 TERA=$((2048 * 1024 * 1024))		# sectors
 

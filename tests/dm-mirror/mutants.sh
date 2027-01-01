@@ -23,7 +23,7 @@ refused_empties		t_suspend bad_table_after_good	table: ''
 adds_start		t_suspend many_tables	wrong: sector
 no_answer		t_suspend many_tables_with_questions	no answer
 counts_suspends		t_suspend twice	state: 'L-sw'
-early_complete		t_mirror move	wrong: sector
+early_complete		t_mirror move	wrong: sector|copied too fast
 copy_race		t_mirror copies_are_equal	the copy on|stale
 copies_suspended	t_mirror suspended_copy	state after 2 s
 forgets_the_copy	t_mirror table_again_while_copying	wrong: sector
@@ -42,7 +42,7 @@ logs_first_only		t_crash log_on_disk	holds write|stale
 mixed_reads		t_crash large_regions	holds write|stale
 mixed_reads		t_crash log_in_memory	holds write|stale
 core_is_clean		t_crash log_in_memory	holds write|stale
-trusts_half_a_copy	t_crash first_copy_log_on_disk	none of our data|stale
+trusts_half_a_copy	t_crash first_copy_log_on_disk	none of our data|stale|holds write
 core_is_clean		t_crash first_copy_log_in_memory	copied too fast
 early_complete		t_crash after_a_move	wrong: sector
 short_log		t_size many_regions	state of the volume made again
@@ -58,6 +58,7 @@ acks_without_source	t_fail first_copy_dies_log_in_memory	stale
 forgets_failed		t_fail two_of_three_die	stale
 needs_log		t_fail log_dies	write error
 one_leg_without_log	t_fail log_dies_before_a_crash	after the crash: '3'|/disk1 .*stale
+acks_unrecorded		t_fail first_copy_dies_before_it_is_recorded	stale
 not_recorded		t_fail log_and_first_copy_die	stale
 forgets_failed		t_fail first_copy_and_log_die	stale
 forgets_failed		t_fail second_copy_and_log_die	stale

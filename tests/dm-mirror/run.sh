@@ -1,12 +1,17 @@
 #!/bin/sh
 # run.sh: the tests, and a verdict that can be trusted.
 #
-#	run.sh [-n] [name]...
+#	run.sh [-n] [-r rounds] [name]...
 #
 # Without names it runs all of them but t_power, which takes the machine down.
-# They need root, vnd0 to vnd3, and a machine that nobody else uses; it takes
+# They need root, vnd0 to vnd3, no ccd, and a machine that nobody else uses; it takes
 # some hours.  With -n nothing is run: it only shows whether the plans of the
 # tests add up.
+#
+# A defect that needs bad luck may not show the first time.  With -r everything is
+# run that many times, one round after the other, and a test has passed only if it
+# did so in every round.  Each round has logs of its own, and of a test that failed
+# all its files are kept in run/kept, but for the disks.
 #
 # Two of them run at the same time: one of those with the driver in a rump
 # server, which share nothing, and one of the others, as there is only one kernel.
@@ -29,12 +34,12 @@ ALL="
 t_suspend.rump		20
 t_mirror.rump		60
 t_crash.rump		90
-t_size.rump		90
 t_suspend.kernel	20
 t_mirror.kernel		60
 t_crash.kernel		120
 t_fail.kernel		60
 t_refusing.kernel	30
+t_size.kernel		60
 t_plain			30
 t_lifecycle		60
 t_pvmove		90
@@ -50,6 +55,7 @@ LIB=${LIB:-$(cd "$(dirname "$0")" && pwd)}
 export WORK="${WORK:-/var/tmp/dm-mirror}"
 LOGS=$WORK/run
 DRY=
+ROUNDS=1
 
 die()
 {
@@ -122,18 +128,31 @@ dry_verdict()
 	esac
 }
 
-# test_one <name>: leaves a line in its result, "pass" or "FAIL" or "dry".
+# keep <name> <round>: what a test has left, as the next round begins with nothing.
+keep()
+{
+	local to="$LOGS/kept/$1.$2"
+
+	[ -d "$WORK/$1" ] || return
+	mkdir -p "$to" &&
+	    (cd "$WORK/$1" && find . -type f -size -20480 |
+	    cpio -pdm "$to" 2>/dev/null) ||
+		echo "cannot keep all files of $1, round $2"
+}
+
+# test_one <name> [<round>]: leaves a line in its result, "pass" or "FAIL" or
+# "dry".
 test_one()
 {
-	local name="$1" file on cases log why start took
+	local name="$1" round="${2:-}" file on cases log why start took
 
 	file=$LIB/${name%%.*}.sh
 	on=${name#"${name%%.*}"}
 	on=${on#.}
 	cases=$(grep -c '^case_' "$file")
-	log=$LOGS/$name.log
+	log=$LOGS/$name${round:+.$round}.log
 	start=$(date +%s)
-	run "$name" "$(minutes "$name")" env ${on:+"ON=$on"} \
+	run "$name${round:+.$round}" "$(minutes "$name")" env ${on:+"ON=$on"} \
 	    ${DRY:+"DRY=$DRY"} sh "$file"
 	took=$((($(date +%s) - start + 59) / 60))
 	if [ -e "$LOGS/stop" ]; then
@@ -145,6 +164,7 @@ test_one()
 	fi
 	if [ -n "$why" ]; then
 		printf 'FAIL  %-18s %s\n' "$name" "$why; see $log"
+		[ -z "$round" ] || keep "$name" "$round" >&2
 	elif [ -n "$DRY" ]; then
 		printf 'dry   %-18s %s\n' "$name" "$(tail -1 "$log")"
 	else
@@ -156,8 +176,19 @@ test_one()
 # lane <rump or kernel>: the tests of this kind, one after the other.
 lane()
 {
-	local kind="$1" name
+	local round=1
 
+	while [ $round -le $ROUNDS ]; do
+		one_round "$1" $round
+		round=$((round + 1))
+	done
+}
+
+one_round()
+{
+	local kind="$1" round="$2" name
+
+	[ $ROUNDS -gt 1 ] || round=
 	for name in $NAMES; do
 		[ ! -e "$LOGS/stop" ] || return
 		case $name in
@@ -165,7 +196,7 @@ lane()
 		*) [ "$kind" = kernel ] || continue ;;
 		esac
 		if [ -z "$DRY" ]; then
-			test_one "$name"
+			test_one "$name" $round
 		else
 			DRY=1 test_one "$name"
 			DRY=2 test_one "$name"
@@ -225,10 +256,17 @@ together()
 	[ ! -e "$LOGS/stop" ] || die "interrupted"
 }
 
-if [ "${1:-}" = -n ]; then
-	DRY=1
-	shift
-fi
+while getopts nr: option; do
+	case $option in
+	n) DRY=1 ;;
+	r) ROUNDS=$OPTARG ;;
+	*) die "run.sh [-n] [-r rounds] [name]..." ;;
+	esac
+done
+shift $((OPTIND - 1))
+case $ROUNDS in
+''|*[!0-9]*|0*) die "not a number of rounds: '$ROUNDS'" ;;
+esac
 list_is_complete || die "the list of tests is not complete"
 all=$(echo "$ALL" | awk 'NF == 2 { print $1 }')
 [ $# -gt 0 ] || set -- $all
@@ -242,6 +280,7 @@ exec 9>>"$LOGS/lock"
 flock -w 5 9 9>&9 || die "run.sh is running already in $WORK, or a test it has \
 started; another WORK is another place"
 rm -f "$LOGS"/*.result "$LOGS"/*.pid "$LOGS/stop" "$LOGS/doubt"
+rm -rf "${LOGS:?}/kept"
 cc -std=gnu11 -O2 -Wall -Wextra -Werror -o "$LOGS/limit" "$LIB/limit.c" ||
     die "cannot build limit"
 trap ': >"$LOGS/stop"' HUP INT TERM
@@ -264,8 +303,8 @@ fi
 together "lane kernel" "lane rump"
 
 # Whatever has left no result did not pass.
-want=pass times=1
-[ -z "$DRY" ] || { want=dry times=2; }
+want=pass times=$ROUNDS
+[ -z "$DRY" ] || { want=dry times=$((2 * ROUNDS)); }
 BAD=
 for name in $NAMES; do
 	[ "$(cut -d ' ' -f 1 "$LOGS/$name.result" 2>/dev/null)" = \
@@ -284,8 +323,10 @@ echo "NOT RUN:$NOT_RUN $BY_HAND, which takes the machine down"
 (. "$LIB/driver.sh" && module_has_assertions) ||
     echo "NOTE: the module was built without DIAGNOSTIC, so it checks less"
 n=$(echo "$NAMES" | wc -l | tr -d ' ')
+often=
+[ $ROUNDS = 1 ] || often=" $ROUNDS times"
 [ -z "$NOT_RUN" ] || {
-	echo "PARTIAL: only $n tests were run, and passed"
+	echo "PARTIAL: only $n tests were run, and passed$often"
 	exit 3
 }
-echo "PASS: all $n tests"
+echo "PASS: all $n tests$often"

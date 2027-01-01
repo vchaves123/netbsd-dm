@@ -9,6 +9,7 @@ that everything was looked at.
 ```sh
 sh run.sh              # everything; needs root and some hours
 sh run.sh t_fail.kernel t_pvmove    # only these
+sh run.sh -r 5         # everything, five times: for defects that need bad luck
 sh run.sh -n           # only show whether the plans of the tests add up
 sh t_power.sh start    # by hand: the machine goes down
 sh t_power.sh resume   # when it is back
@@ -16,9 +17,10 @@ sh t_power.sh resume   # when it is back
 
 They run what was built in the object directory, never what is installed, and
 refuse to start if a source file has changed since then.  They need a NetBSD
-machine that nobody else uses, with `vnd0` to `vnd3` free: the `dm` module is
-loaded again, and the volume group `dmtest` comes and goes.  About 17 GB are used
-in `/var/tmp/dm-mirror`, where the logs are as well; set `WORK` for another place.
+machine that nobody else uses, with `vnd0` to `vnd3` and all `ccd` free: the `dm`
+module is loaded again, and the volume group `dmtest` comes and goes.  About 17 GB
+are used in `/var/tmp/dm-mirror`, where the logs are as well; set `WORK` for another
+place.
 
 ### At the same time
 
@@ -29,7 +31,7 @@ disks and all that it says, so nothing gets mixed up.  Locks see to the rest:
 | | Together? |
 | --- | --- |
 | tests in a rump server, `selftest.sh`, tests with `-n` or `DRY=1` | any number |
-| tests in the kernel, and all that use `lvm` | one per machine: they load the driver again, use the same `vnd` disks and look at every message of the kernel |
+| tests in the kernel, and all that use `lvm` | one per machine: they load the driver again, use the same `vnd` and `ccd` disks and look at every message of the kernel |
 | the same test twice, `run.sh` twice, `mutants.sh` twice | not with the same `WORK` |
 
 What cannot run now says so and fails, after five seconds.  To save more time, take
@@ -50,6 +52,10 @@ repository, this shows the files that are not the same:
 git ls-files sys external | xargs cksum | grep -vxFf sources
 ```
 
+One `PASS` may be luck.  With `-r` a test passes only if it does so in every round;
+the log of each round stays in `run`, and the files of those that failed are in
+`run/kept`.
+
 ## What has to be true
 
 | | Guarantee | Shown by |
@@ -62,7 +68,7 @@ git ls-files sys external | xargs cksum | grep -vxFf sources
 | G6 | If all disks are away for a moment, nothing is lost. | `t_fail` |
 | G7 | A volume can be used while it is copied, moved or converted. | `t_mirror` `t_pvmove` `t_lvconvert` |
 | G8 | A crash at any moment is harmless. | `t_crash` `t_lvm_crash` `t_power` |
-| G9 | The machine starts without one of the disks. | `t_boot` |
+| G9 | The machine starts without one of the disks, and mirrored volumes do after a command by hand. | `t_boot` |
 | G10 | The copy on a new disk is as good as the one it replaces. | `t_replace` |
 | G11 | A command tells the truth, comes to an end, and changes nothing if it refuses. | all with `lvm` |
 | G12 | No command removes the only complete copy. | `t_lvconvert` `t_stale` |
@@ -73,6 +79,9 @@ git ls-files sys external | xargs cksum | grep -vxFf sources
 
 Some of this is a decision, and others are possible:
 
+- If a disk is missing when the machine starts, the mirrored volumes wait for
+  somebody to start them with `vgchange -a y --partial`.  Booting from a mirrored
+  volume is not a matter of these tests.
 - The volume goes on when the disk with the log dies.  Then nobody can know which
   writes a crash has cut off, so in that case the copies may differ there; all
   that was acknowledged is on both of them.
@@ -105,7 +114,8 @@ The tests are tested as well, and `run.sh` does nothing before that has worked:
 
 Some mistakes show only for a moment, such as when a copy is made equal again
 after a crash.  A test that comes too late for that has seen nothing, so it has to
-prove that it was there in time, or it fails.
+prove that it was there in time, or it fails.  `t_crash` goes on for some more
+rounds until it has seen enough, but not for ever.
 
 The tests with `lvm` have no such counterpart: only their parts are tested, and
 their plans.
@@ -131,7 +141,7 @@ their plans.
 | `driver.sh` | finds, checks and loads what is tested |
 | `rumpenv.sh` | the driver in a rump kernel, disks are files |
 | `kernelenv.sh` | the driver in the kernel, on `vnd` disks that can fail |
-| `lvmenv.sh` | the same with `lvm` |
+| `lvmenv.sh` | the same with `lvm`, which finds each disk as a `ccd` of one part |
 | `fakeenv.sh` `fakedm.c` | no driver, to test the tests |
 | `selftest.sh` `mutants.sh` | the tests of the tests |
 | `io_loop.sh` | load on a file system, to be used by hand |

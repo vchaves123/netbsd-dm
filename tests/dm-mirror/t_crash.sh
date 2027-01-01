@@ -11,6 +11,7 @@ N=131072		# sectors of the volume, 64 MiB
 BUSY=$((N / 4))		# only the first part of it is in use
 A=0:0 B=1:4096
 ROUNDS=4
+MOST=20			# if it was never in time
 
 # crash_in_use: some moments after everything has begun.  (ok, twice)
 crash_in_use()
@@ -29,9 +30,13 @@ crash_in_use()
 # while the copies are being made equal again, then everything has to be right.
 # The last regions in use are the ones where most of it happens, so they have to
 # wait for the others; this many sectors have to be read before their turn comes.
+# Each of them has an even chance to show a driver that reads from both copies.
+# It takes luck to be in time, so there are more rounds until they are enough.
 crashes_while_writing()
 {
-	local log="$1" region="$2" in_time="$3" round=0 i table hot
+	local log="$1" region="$2" in_time="$3" round=0 i table hot checks=30
+
+	[ "$log" != core ] || checks=27
 
 	hot=$((4 * region))
 	disks 3 80
@@ -43,7 +48,9 @@ crashes_while_writing()
 	in_sync v
 	pause 12		# it takes a while until the log is clean
 	CUT=0 IN_TIME=0
-	while [ $round -lt $ROUNDS ]; do
+	while [ $round -lt $ROUNDS ] || { [ -z "$DRY" ] &&
+	    [ $IN_TIME -lt "$in_time" ] && [ $round -lt $MOST ]; }; do
+		[ $round -lt $ROUNDS ] || plan_more $checks
 		for i in 1 2 3; do
 			crash_in_use
 			io_watch hot $A $B
@@ -92,14 +99,14 @@ case_large_regions()
 {
 	plan $((1 + ROUNDS * (3 * 7 + 9) + 5))
 	complaints_allowed
-	crashes_while_writing 2 2048 50
+	crashes_while_writing 2 2048 10
 }
 
 case_log_in_memory()
 {
 	plan $((1 + ROUNDS * (3 * 6 + 9) + 5))
 	complaints_allowed
-	crashes_while_writing core 128 50
+	crashes_while_writing core 128 10
 }
 
 # crash_during_first_copy <log>: the second disk is still worthless.

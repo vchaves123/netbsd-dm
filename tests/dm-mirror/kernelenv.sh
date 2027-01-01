@@ -1,7 +1,7 @@
 # kernelenv.sh: the driver in the running kernel, on vnd(4) disks backed by
 # files.  Sourced by the tests; see dm.sh for what it provides.
 #
-# Needs root, vnd0 to vnd3, and no other use of the driver, as it is loaded
+# Needs root, vnd0 to vnd3, no ccd, and no other use of the driver, as it is loaded
 # again for every test, and all messages of the kernel are looked at.  So there
 # can be only one test of this kind at a time, wherever its directory is.
 # Between each vnd and the volumes is a linear device, diskN, which can be made to
@@ -14,6 +14,7 @@ ON=${ON-kernel}
 
 DM=dmsetup
 NOISE=
+BUSY='.*([Bb]usy|errno 16).*'	# why what is in use is not removed
 POOL=$WORK/disks		# images are kept, as making them takes time
 
 env_check()
@@ -31,17 +32,39 @@ env_check()
 		[ "$(vnconfig -l "vnd$i")" = "vnd$i: not in use" ] ||
 		    die "vnd$i is in use"
 	done
+	[ -z "$(ccdconfig -g 2>/dev/null)" ] || die "a ccd is in use"
 	! pgrep -lx lvm || die "lvm is running"
 	why=$(find /dev/mapper ! -type d ! -type b ! -type c)
 	[ -z "$why" ] || die "this is not a device: $why"
+	remove_group_dir || die "/dev/dmtest is in the way"
 	machine_state >"$T/state" || die "cannot tell the state of the machine"
+}
+
+# A case that dies halfway leaves the links of lvm in /dev/dmtest behind, and
+# then lvm refuses to make the volume group again.  A link that was new when the
+# machine went down may be empty.  Nothing but these links is removed, so this fails if
+# there is anything else.
+remove_group_dir()
+{
+	local dir="${1:-/dev/dmtest}" link
+
+	[ -d "$dir" ] || return 0
+	for link in "$dir"/*; do
+		[ -L "$link" ] || continue
+		case $(readlink "$link") in
+		""|/dev/mapper/dmtest-*|/dev/mapper/rdmtest-*) rm -f "$link" ;;
+		esac
+	done
+	rmdir "$dir"
 }
 
 # Everything that a test may leave behind.
 machine_state()
 {
 	echo "== volumes" && dmsetup ls && ls /dev/mapper &&
+	    echo "== volume group" && { ls -d /dev/dmtest 2>/dev/null || :; } &&
 	    echo "== disks" && vnconfig -l &&
+	    { ccdconfig -g 2>/dev/null || :; } &&
 	    echo "== mounted" && mount &&
 	    echo "== processes" && { pgrep -lx lvm || :; }
 }
@@ -74,7 +97,7 @@ env_end()
 
 	pkill -9 -x lvm
 	touch "$C/volumes"
-	for pass in 1 2 3 4; do
+	for pass in 1 2 3 4 5 6; do
 		for name in $(mount | awk -v c="$C/" \
 		    'index($3, c) == 1 { print $3 }'); do
 			limit 60 umount -f "$name"
@@ -89,6 +112,9 @@ env_end()
 			limit 10 dmsetup remove "$name"
 		done
 		for i in 0 1 2 3; do
+			[ ! -e "$C/ccd$i" ] ||
+			    ! limit 30 ccdconfig -u "ccd$i" ||
+			    rm "$C/ccd$i"
 			case $(vnconfig -l "vnd$i") in
 			*"not in use") ;;
 			*) limit 30 vnconfig -u "vnd$i" ;;
@@ -101,6 +127,7 @@ env_end()
 		*) limit 30 vnconfig -F -u "vnd$i" ;;
 		esac
 	done
+	remove_group_dir
 }
 
 env_left()
@@ -125,7 +152,7 @@ via()
 }
 
 # image <file> <MiB>: with all its blocks, as vnd works differently on a file
-# with holes.
+# with holes.  Only one of a tebibyte or more has to have them.
 image()
 {
 	if [ -z "$DRY" ] && [ -f "$1" ] &&
@@ -133,6 +160,11 @@ image()
 		return
 	fi
 	[ -n "$DRY" ] || mkdir -p "$(dirname "$1")"
+	if [ "$2" -ge 1048576 ]; then
+		cmd dd if=/dev/zero of="$1" bs=1m count=1 seek=$(($2 - 1)) \
+		    msgfmt=quiet
+		return
+	fi
 	cmd -t 900 dd if=/dev/zero of="$1" bs=1m count="$2" msgfmt=quiet
 }
 
@@ -207,6 +239,16 @@ disk_fails()
 {
 	switch "disk$1" "0 $((MB * 2048)) error"
 	_refused $_read_disk "if=/dev/mapper/rdisk$1"
+}
+
+# Requests to this disk are neither done nor refused, until the power fails.
+disk_stalls()
+{
+	dm suspend "disk$1"
+	case $DRY$(attr "disk$1") in
+	[12]*|??s*) ;;
+	*) fail "disk $1 was not suspended" ;;
+	esac
 }
 
 # disk_has_bad_sectors <n> <sector> <count>: neither the first nor the last one.

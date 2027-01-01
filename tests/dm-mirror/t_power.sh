@@ -23,7 +23,7 @@ prepare()
 	local job
 
 	plan 5
-	disks 4 700
+	disks 4 800
 	mirrored_lv lv0 256 2 0 1
 	linear_lv lv1 512 0
 	lv_io lv0 256
@@ -63,7 +63,7 @@ case_resume()
 	ok "the machine was started again"
 
 	# The same disks, and what is known of them.
-	DISKS=4 MB=700
+	DISKS=4 MB=800
 	for name in vnd0 vnd1 vnd2 vnd3 lv0.model lv0.dev lv0.size lv0.at \
 	    lv1.model lv1.dev lv1.size lv1.at; do
 		[ -z "$DRY" ] || echo 0 >"$C/$name"

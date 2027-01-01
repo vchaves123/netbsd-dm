@@ -58,7 +58,10 @@ case_striped()
 	    tr -d ' ')" 0
 }
 
-# What is in use can neither be removed nor taken down.
+# What is in use can neither be removed nor taken down.  lvm does not see that it is
+# open, but the driver refuses.
+IN_USE='(Can.t (remove|deactivate) .*open.*|Unable to deactivate dmtest-lv0 .*)'
+
 case_in_use()
 {
 	plan 10
@@ -66,11 +69,9 @@ case_in_use()
 	linear_lv lv0 64 0
 	lv_io lv0 64
 	io_start lv0
-	lvm_refused 'Can.t remove open logical volume "lv0"' lvremove -f \
-	    $VG/lv0
-	lvm_refused 'Can.t deactivate volume group .* with 1 open .*' \
-	    vgchange -a n $VG
-	lvm_refused 'Can.t remove open logical volume "lv0"' vgremove -f $VG
+	lvm_refused "$IN_USE" lvremove -f $VG/lv0
+	lvm_refused "$IN_USE" vgchange -a n $VG
+	lvm_refused "$IN_USE" vgremove -f $VG
 	vg_is "lv0=0"
 	io_goes_on lv0
 	io_stop lv0
