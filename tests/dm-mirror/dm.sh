@@ -80,10 +80,13 @@ switch()
 }
 
 # mirror <sectors> <log> <region> <leg>...: the table of a mirror.  The log is
-# "core" or the number of a disk, and a leg is <disk>:<first sector>.
+# "core" or the number of a disk, and a leg is <disk>:<first sector>.  With
+# BLOCK set the table says "block_on_error".
 mirror()
 {
-	local sectors="$1" log="$2" region="$3" legs= leg
+	local sectors="$1" log="$2" region="$3" legs= leg n=0 word=
+
+	[ -z "${BLOCK:-}" ] || { n=1 word=" block_on_error"; }
 
 	shift 3
 	for leg; do
@@ -91,9 +94,9 @@ mirror()
 	done
 	case $log in
 	core)
-		echo "0 $sectors mirror core 1 $region $#$legs" ;;
+		echo "0 $sectors mirror core $((1 + n)) $region$word $#$legs" ;;
 	*)
-		echo "0 $sectors mirror disk 2 $(dev "$log") $region $#$legs" ;;
+		echo "0 $sectors mirror disk $((2 + n)) $(dev "$log") $region$word $#$legs" ;;
 	esac
 }
 

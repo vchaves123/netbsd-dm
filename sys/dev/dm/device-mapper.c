@@ -45,6 +45,7 @@
 #include <sys/ioccom.h>
 #include <sys/kmem.h>
 #include <sys/kauth.h>
+#include <sys/container_of.h>
 
 #include "netbsd-dm.h"
 #include "dm.h"
@@ -61,6 +62,7 @@ static dev_type_size(dmsize);
 static void dm_io_put(dm_dev_t *);
 static void dm_io_done(struct buf *);
 static void dm_io_submit(dm_dev_t *, struct buf *);
+static void dm_io_work(struct work *, void *);
 
 /* attach and detach routines */
 #ifdef _MODULE
@@ -175,16 +177,23 @@ dm_modcmd(modcmd_t cmd, void *arg)
 
 	switch (cmd) {
 	case MODULE_CMD_INIT:
+		error = dm_io_init();
+		if (error)
+			break;
+
 		error = devsw_attach(dm_cd.cd_name, &dm_bdevsw, &bmajor,
 		    &dm_cdevsw, &cmajor);
 		if (error == EEXIST)
 			error = 0;
-		if (error)
+		if (error) {
+			dm_io_fini();
 			break;
+		}
 
 		error = config_cfdriver_attach(&dm_cd);
 		if (error) {
 			devsw_detach(&dm_bdevsw, &dm_cdevsw);
+			dm_io_fini();
 			return error;
 		}
 
@@ -192,6 +201,7 @@ dm_modcmd(modcmd_t cmd, void *arg)
 		if (error) {
 			config_cfdriver_detach(&dm_cd);
 			devsw_detach(&dm_bdevsw, &dm_cdevsw);
+			dm_io_fini();
 			aprint_error("%s: unable to register cfattach\n",
 			    dm_cd.cd_name);
 			return error;
@@ -218,6 +228,7 @@ dm_modcmd(modcmd_t cmd, void *arg)
 		config_cfattach_detach(dm_cd.cd_name, &dm_ca);
 
 		devsw_detach(&dm_bdevsw, &dm_cdevsw);
+		dm_io_fini();
 		break;
 	case MODULE_CMD_STAT:
 		return ENOTTY;
@@ -324,11 +335,19 @@ dmattach(int n)
 {
 	int error;
 
+	error = dm_io_init();
+	if (error) {
+		aprint_error("%s: unable to create the workqueue\n",
+		    dm_cd.cd_name);
+		return;
+	}
+
 	error = config_cfattach_attach(dm_cd.cd_name, &dm_ca);
-	if (error)
+	if (error) {
 		aprint_error("%s: unable to register cfattach\n",
 		    dm_cd.cd_name);
-	else
+		dm_io_fini();
+	} else
 		dm_doinit();
 }
 
@@ -605,11 +624,34 @@ disk_ioctl_switch(dev_t dev, unsigned long cmd, void *data)
  * completion, so that a suspended device really has no I/O in flight.
  * Requests arriving while the device is suspended are queued and issued
  * again on resume, against whatever table is active by then.
+ *
+ * A target may also give a request back with dm_io_do_again().  Such a request
+ * is not completed, but queued with the held ones once all its pieces are
+ * done, and submitted again: by dm_io_resume(), or by a worker if the device
+ * is not suspended any more by then.  Nobody waits for it.
  */
 struct dm_io {
 	dm_dev_t *dmv;
 	struct buf *orig;
+	bool again;			/* protected by dmv->io_mtx */
 };
+
+static struct workqueue *dm_io_wq;
+
+int
+dm_io_init(void)
+{
+
+	return workqueue_create(&dm_io_wq, "dmio", dm_io_work, NULL, PRI_BIO,
+	    IPL_NONE, WQ_MPSAFE);
+}
+
+void
+dm_io_fini(void)
+{
+
+	workqueue_destroy(dm_io_wq);
+}
 
 static void
 dm_io_put(dm_dev_t *dmv)
@@ -629,12 +671,71 @@ dm_io_done(struct buf *bp)
 	dm_dev_t *dmv = io->dmv;
 	struct buf *orig = io->orig;
 
+	mutex_enter(&dmv->io_mtx);
+	if (io->again) {
+		/* Whatever the error, "orig" is not done with. */
+		bufq_put(dmv->deferred, orig);
+		KASSERT(dmv->inflight > 0);
+		if (--dmv->inflight == 0)
+			cv_broadcast(&dmv->io_cv);
+		if (!dmv->suspended && !dmv->work_queued) {
+			dmv->work_queued = true;
+			workqueue_enqueue(dm_io_wq, &dmv->work, NULL);
+		}
+		mutex_exit(&dmv->io_mtx);
+		/* dmv may be gone from here on. */
+		putiobuf(bp);
+		kmem_intr_free(io, sizeof(*io));
+		return;
+	}
+	mutex_exit(&dmv->io_mtx);
+
 	orig->b_error = bp->b_error;
 	orig->b_resid = bp->b_resid;
 	putiobuf(bp);
 	kmem_intr_free(io, sizeof(*io));
 	biodone(orig);
 	dm_io_put(dmv);
+}
+
+/*
+ * For a target: do the request of this piece again, on the table which is
+ * active then.  Called instead of completing the piece, with no lock held.
+ */
+void
+dm_io_do_again(struct buf *nestbuf)
+{
+	struct buf *bp = nestbuf->b_private;
+	struct dm_io *io = bp->b_private;
+	dm_dev_t *dmv = io->dmv;
+
+	KASSERT(bp->b_iodone == dm_io_done);
+
+	mutex_enter(&dmv->io_mtx);
+	io->again = true;
+	mutex_exit(&dmv->io_mtx);
+
+	nestbuf->b_error = EIO;
+	nestbuf->b_resid = nestbuf->b_bcount;
+	biodone(nestbuf);
+}
+
+/* Submit what came back while the device was not suspended. */
+static void
+dm_io_work(struct work *wk, void *arg)
+{
+	dm_dev_t *dmv = container_of(wk, dm_dev_t, work);
+	struct buf *bp;
+
+	mutex_enter(&dmv->io_mtx);
+	dmv->work_queued = false;
+	while (!dmv->suspended && (bp = bufq_get(dmv->deferred)) != NULL) {
+		dmv->inflight++;
+		mutex_exit(&dmv->io_mtx);
+		dm_io_submit(dmv, bp);
+		mutex_enter(&dmv->io_mtx);
+	}
+	mutex_exit(&dmv->io_mtx);
 }
 
 /*
@@ -669,6 +770,7 @@ dm_io_submit(dm_dev_t *dmv, struct buf *orig)
 	io = kmem_intr_alloc(sizeof(*io), KM_SLEEP);
 	io->dmv = dmv;
 	io->orig = orig;
+	io->again = false;
 
 	bp = getiobuf(NULL, true);
 	bp->b_dev = orig->b_dev;
@@ -778,7 +880,12 @@ dmstrategy(struct buf *bp)
 }
 
 /*
- * Hold new I/O and wait for the I/O in flight to complete.
+ * Hold new I/O and wait for the I/O in flight to complete.  What a target
+ * holds back is handed back for that.
+ *
+ * Known limit: two ioctls must not change the state of the same device at the
+ * same time.  A resume by one process can let the targets hold again while the
+ * suspend of another one waits, which then waits until it is interrupted.
  */
 int
 dm_io_suspend(dm_dev_t *dmv)
@@ -787,12 +894,19 @@ dm_io_suspend(dm_dev_t *dmv)
 
 	mutex_enter(&dmv->io_mtx);
 	dmv->suspended = true;
+	mutex_exit(&dmv->io_mtx);
+
+	dm_table_hand_back(&dmv->table_head, true);
+
+	mutex_enter(&dmv->io_mtx);
 	while (dmv->inflight > 0 && error == 0)
 		error = cv_wait_sig(&dmv->io_cv, &dmv->io_mtx);
 	mutex_exit(&dmv->io_mtx);
 
-	if (error)
+	if (error) {
+		dm_table_hand_back(&dmv->table_head, false);
 		dm_io_resume(dmv);
+	}
 
 	return error;
 }
@@ -825,6 +939,21 @@ dm_io_abort(dm_dev_t *dmv)
 	struct buf *bp;
 
 	mutex_enter(&dmv->io_mtx);
+	dmv->suspended = true;
+	mutex_exit(&dmv->io_mtx);
+
+	dm_table_hand_back(&dmv->table_head, true);
+
+	mutex_enter(&dmv->io_mtx);
+	while (dmv->inflight > 0)
+		cv_wait(&dmv->io_cv, &dmv->io_mtx);
+	mutex_exit(&dmv->io_mtx);
+
+	/* Nothing is in flight, so the work cannot be queued again. */
+	workqueue_wait(dm_io_wq, &dmv->work);
+
+	/* Only now all requests that were handed back are here. */
+	mutex_enter(&dmv->io_mtx);
 	while ((bp = bufq_get(dmv->deferred)) != NULL) {
 		mutex_exit(&dmv->io_mtx);
 		bp->b_error = ENXIO;
@@ -832,8 +961,6 @@ dm_io_abort(dm_dev_t *dmv)
 		biodone(bp);
 		mutex_enter(&dmv->io_mtx);
 	}
-	while (dmv->inflight > 0)
-		cv_wait(&dmv->io_cv, &dmv->io_mtx);
 	mutex_exit(&dmv->io_mtx);
 }
 

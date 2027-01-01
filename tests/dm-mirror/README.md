@@ -78,6 +78,7 @@ the log of each round stays in `run`, and the files of those that failed are in
 | G16 | A sector that cannot be read is taken from the other copy.  If there is none, only that sector is lost, and `pvmove` says that it cannot go on. | `t_fail` `t_refusing` `t_pvmove` |
 | G17 | The bitmap on the disk is the one of LVM2 on Linux. | `t_bitmap` |
 | G18 | Who waits for an event of a volume, such as a disk that fails or a copy that stops, is woken, and then sees it. | `t_event` |
+| G19 | What a target holds back is done again on the table that is used next: a suspend does not wait for it, and it is neither lost nor failed. | `t_hold` |
 
 Some of this is a decision, and others are possible:
 
@@ -110,8 +111,8 @@ The tests are tested as well, and `run.sh` does nothing before that has worked:
   as a command that hangs, a sector that is stale, a check that was not made, or
   a driver that was built from other sources.
 - `mutants.sh` runs `t_suspend`, `t_mirror`, `t_bitmap`, `t_crash`, `t_size`,
-  `t_fail`, `t_refusing` and `t_event` with `fakedm`, a program that does what
-  the driver has to do.
+  `t_fail`, `t_refusing`, `t_event` and `t_hold` with `fakedm`, a program that
+  does what the driver has to do.
   They have to pass.  Then it makes one mistake after the other, and each time
   the right case has to fail, for the right reason.
 
@@ -141,6 +142,7 @@ their plans.
 | `io.sh` `iocheck.c` | reads and writes that are verified |
 | `limit.c` | ends commands that hang |
 | `dm.sh` | volumes made with `dmsetup` |
+| `under.sh` | disks in a rump server that can fail and stall |
 | `driver.sh` | finds, checks and loads what is tested |
 | `rumpenv.sh` | the driver in a rump kernel, disks are files |
 | `kernelenv.sh` | the driver in the kernel, on `vnd` disks that can fail |

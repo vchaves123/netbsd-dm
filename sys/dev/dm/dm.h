@@ -47,6 +47,7 @@
 #include <sys/disk.h>
 #include <sys/bufq.h>
 #include <sys/disklabel.h>
+#include <sys/workqueue.h>
 
 #include <miscfs/specfs/specdev.h> /* for v_rdev */
 
@@ -163,6 +164,9 @@ typedef struct dm_dev {
 	struct bufq_state *deferred;	/* I/O held while suspended */
 	unsigned int inflight;		/* I/O not yet completed */
 	bool suspended;
+	/* Submits what came back to "deferred" while not suspended. */
+	struct work work;
+	bool work_queued;
 
 	struct disk *diskp;
 	kmutex_t diskp_mtx;
@@ -216,6 +220,11 @@ typedef struct dm_target {
 	/* The table became active, or the device is being suspended. */
 	void (*resume)(dm_table_entry_t *);
 	void (*suspend)(dm_table_entry_t *);
+	/*
+	 * On: give back with dm_io_do_again() every request held now, and
+	 * whatever would be held from now on.  Off: hold again.
+	 */
+	void (*hand_back)(dm_table_entry_t *, bool);
 
 	uint32_t version[3];
 	uint32_t ref_cnt;
@@ -228,6 +237,9 @@ typedef struct dm_target {
 void dmgetproperties(struct disk *, dm_table_head_t *);
 
 /* I/O quiescing */
+int dm_io_init(void);
+void dm_io_fini(void);
+void dm_io_do_again(struct buf *);
 int dm_io_suspend(dm_dev_t *);
 void dm_io_resume(dm_dev_t *);
 void dm_io_abort(dm_dev_t *);
@@ -296,6 +308,7 @@ int dm_target_mirror_destroy(dm_table_entry_t *);
 int dm_target_mirror_secsize(dm_table_entry_t *, unsigned int *);
 void dm_target_mirror_resume(dm_table_entry_t *);
 void dm_target_mirror_suspend(dm_table_entry_t *);
+void dm_target_mirror_hand_back(dm_table_entry_t *, bool);
 
 /* dm_target_error.c */
 int dm_target_error_init(dm_table_entry_t*, int, char **);
@@ -346,6 +359,7 @@ void dm_table_release(dm_table_head_t *, uint8_t s);
 void dm_table_switch_tables(dm_table_head_t *);
 void dm_table_resume_targets(dm_table_head_t *);
 void dm_table_suspend_targets(dm_table_head_t *);
+void dm_table_hand_back(dm_table_head_t *, bool);
 void dm_table_head_init(dm_table_head_t *);
 void dm_table_head_destroy(dm_table_head_t *);
 int dm_table_add_deps(dm_table_entry_t *, dm_pdev_t *);

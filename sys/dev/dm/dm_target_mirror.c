@@ -41,6 +41,9 @@ __KERNEL_RCSID(0, "$NetBSD$");
  *       [block_on_error] <#legs> <device> <offset> ...
  *       [<#features> <feature> ...]
  *
+ * With "block_on_error", a write that cannot be marked because the log device
+ * has failed is held, not failed, until the table changes.
+ *
  * With the "core" log the state is kept in memory only, and the first leg is
  * copied again whenever the table is loaded.  With the "disk" log a bitmap
  * of the regions that are equal is kept on the log device: a region is
@@ -139,6 +142,7 @@ struct mirror_config {
 	uint64_t length;		/* in DEV_BSIZE units */
 	uint32_t nregions;
 	bool nosync;
+	bool block;			/* block_on_error */
 
 	kmutex_t mtx;
 	kcondvar_t cv;			/* work for the worker, or progress */
@@ -148,6 +152,7 @@ struct mirror_config {
 	bool initialized;
 	bool log_failed;
 	bool copy_error;
+	bool handing_back;		/* hold nothing */
 	uint8_t *insync;		/* bitmap: the region is equal */
 	uint32_t nsynced;
 	uint32_t copy_next;		/* no region below needs copying */
@@ -163,6 +168,7 @@ struct mirror_config {
 	struct bufq_state *held;	/* writes to the region being copied */
 	struct bufq_state *unmarked;	/* writes to regions not marked yet */
 	TAILQ_HEAD(, mirror_read) retry;
+	struct bufq_state *blocked;	/* writes that cannot be marked */
 
 	bool loaded;			/* the log was read */
 	bool running;			/* the worker exists */
@@ -655,6 +661,24 @@ mirror_log_write(struct mirror_config *mc, const uint8_t *image,
 }
 
 /*
+ * Hold a write that must not be done as things are, or, while nothing is to be
+ * held, give it back to be done again.
+ */
+static void
+mirror_block(struct mirror_config *mc, struct buf *bp)
+{
+
+	mutex_enter(&mc->mtx);
+	if (mc->handing_back) {
+		mutex_exit(&mc->mtx);
+		dm_io_do_again(bp);
+	} else {
+		bufq_put(mc->blocked, bp);
+		mutex_exit(&mc->mtx);
+	}
+}
+
+/*
  * Mark the regions of the queued writes, and only then issue them: a write
  * must never reach a leg before its mark is on stable storage.
  */
@@ -697,10 +721,12 @@ mirror_mark_and_issue(struct mirror_config *mc)
 	mutex_exit(&mc->mtx);
 
 	while ((bp = bufq_get(batch)) != NULL) {
-		if (failed)
-			mirror_complete(bp, EIO);
-		else
+		if (!failed)
 			mirror_write_start(mc, bp);
+		else if (mc->block)
+			mirror_block(mc, bp);
+		else
+			mirror_complete(bp, EIO);
 	}
 
 	bufq_free(batch);
@@ -1032,7 +1058,7 @@ dm_target_mirror_init(dm_table_entry_t *table_en, int argc, char **argv)
 	unsigned int i, nargs, nlegs, fixed;
 	uint64_t region_size, numblks;
 	const char *logdev = NULL;
-	bool nosync = false;
+	bool nosync = false, block = false;
 	int ai;
 
 	if (argc < 3)
@@ -1058,8 +1084,9 @@ dm_target_mirror_init(dm_table_entry_t *table_en, int argc, char **argv)
 	for (; ai < 2 + (int)nargs; ai++) {
 		if (strcmp(argv[ai], "nosync") == 0)
 			nosync = true;
-		else if (strcmp(argv[ai], "sync") != 0 &&
-		    strcmp(argv[ai], "block_on_error") != 0)
+		else if (strcmp(argv[ai], "block_on_error") == 0)
+			block = true;
+		else if (strcmp(argv[ai], "sync") != 0)
 			return EINVAL;
 	}
 	nlegs = atoi64(argv[ai++]);
@@ -1075,6 +1102,7 @@ dm_target_mirror_init(dm_table_entry_t *table_en, int argc, char **argv)
 	mc->length = table_en->length;
 	mc->nregions = howmany(mc->length, region_size);
 	mc->nosync = nosync;
+	mc->block = block;
 	mc->copy_first = MIRROR_NO_REGION;
 	mc->copy_last = 0;
 	mutex_init(&mc->mtx, MUTEX_DEFAULT, IPL_NONE);
@@ -1082,6 +1110,7 @@ dm_target_mirror_init(dm_table_entry_t *table_en, int argc, char **argv)
 	bufq_alloc(&mc->held, "fcfs", 0);
 	bufq_alloc(&mc->unmarked, "fcfs", 0);
 	TAILQ_INIT(&mc->retry);
+	bufq_alloc(&mc->blocked, "fcfs", 0);
 	mc->bitmap_size = howmany(mc->nregions, NBBY);
 	mc->insync = kmem_zalloc(mc->bitmap_size, KM_SLEEP);
 	mc->recent = kmem_zalloc(mc->bitmap_size, KM_SLEEP);
@@ -1187,13 +1216,14 @@ dm_target_mirror_table(void *target_config)
 	params = kmem_alloc(DM_MAX_PARAMS_SIZE, KM_SLEEP);
 	if (mc->log == NULL)
 		off = snprintf(params, DM_MAX_PARAMS_SIZE, "core %u",
-		    mc->nosync ? 2 : 1);
+		    1 + mc->nosync + mc->block);
 	else
 		off = snprintf(params, DM_MAX_PARAMS_SIZE, "disk %u %s",
-		    mc->nosync ? 3 : 2, mc->log->udev_name);
+		    2 + mc->nosync + mc->block, mc->log->udev_name);
 	off += snprintf(params + off, DM_MAX_PARAMS_SIZE - off,
-	    " %" PRIu64 "%s %u", mc->region_size,
-	    mc->nosync ? " nosync" : "", mc->nlegs);
+	    " %" PRIu64 "%s%s %u", mc->region_size,
+	    mc->nosync ? " nosync" : "",
+	    mc->block ? " block_on_error" : "", mc->nlegs);
 	for (i = 0; i < mc->nlegs; i++)
 		off += snprintf(params + off, DM_MAX_PARAMS_SIZE - off,
 		    " %s %" PRIu64, mc->leg[i].pdev->udev_name,
@@ -1235,6 +1265,10 @@ dm_target_mirror_resume(dm_table_entry_t *table_en)
 {
 	struct mirror_config *mc = table_en->target_config;
 
+	mutex_enter(&mc->mtx);
+	mc->handing_back = false;
+	mutex_exit(&mc->mtx);
+
 	if (mc->running)
 		return;
 
@@ -1269,6 +1303,23 @@ dm_target_mirror_suspend(dm_table_entry_t *table_en)
 	mutex_exit(&mc->mtx);
 }
 
+/* See the hand_back member of struct dm_target. */
+void
+dm_target_mirror_hand_back(dm_table_entry_t *table_en, bool on)
+{
+	struct mirror_config *mc = table_en->target_config;
+	struct buf *bp;
+
+	mutex_enter(&mc->mtx);
+	mc->handing_back = on;
+	while (on && (bp = bufq_get(mc->blocked)) != NULL) {
+		mutex_exit(&mc->mtx);
+		dm_io_do_again(bp);
+		mutex_enter(&mc->mtx);
+	}
+	mutex_exit(&mc->mtx);
+}
+
 int
 dm_target_mirror_destroy(dm_table_entry_t *table_en)
 {
@@ -1283,6 +1334,8 @@ dm_target_mirror_destroy(dm_table_entry_t *table_en)
 			dm_pdev_decr(mc->log);
 		bufq_free(mc->held);
 		bufq_free(mc->unmarked);
+		KASSERT(bufq_peek(mc->blocked) == NULL);
+		bufq_free(mc->blocked);
 		kmem_free(mc->insync, mc->bitmap_size);
 		kmem_free(mc->recent, mc->bitmap_size);
 		if (mc->image != NULL)

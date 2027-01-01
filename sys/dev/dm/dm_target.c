@@ -355,6 +355,7 @@ dm_target_init(void)
 	dmt->secsize = &dm_target_mirror_secsize;
 	dmt->resume = &dm_target_mirror_resume;
 	dmt->suspend = &dm_target_mirror_suspend;
+	dmt->hand_back = &dm_target_mirror_hand_back;
 	if (dm_target_insert(dmt))
 		printf("Failed to insert mirror\n");
 

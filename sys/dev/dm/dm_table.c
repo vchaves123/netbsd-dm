@@ -168,6 +168,23 @@ dm_table_suspend_targets(dm_table_head_t *head)
 }
 
 /*
+ * Have the targets of the active table give back what they hold, or let them
+ * hold again.  See the hand_back member of struct dm_target.
+ */
+void
+dm_table_hand_back(dm_table_head_t *head, bool on)
+{
+	dm_table_entry_t *table_en;
+	dm_table_t *tbl;
+
+	tbl = dm_table_get_entry(head, DM_TABLE_ACTIVE);
+	SLIST_FOREACH(table_en, tbl, next)
+		if (table_en->target->hand_back)
+			table_en->target->hand_back(table_en, on);
+	dm_table_release(head, DM_TABLE_ACTIVE);
+}
+
+/*
  * Destroy all table data. This function can run when there are no
  * readers on table lists.
  *

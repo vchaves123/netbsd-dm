@@ -10,7 +10,7 @@
 
 set -u
 
-TESTS="t_suspend t_mirror t_bitmap t_crash t_size t_fail t_refusing t_event"
+TESTS="t_suspend t_mirror t_bitmap t_crash t_size t_fail t_refusing t_event t_hold"
 LIST="
 suspend_leaks		t_suspend requests_wait	reads and writes done after 3 s
 never_wakes		t_suspend requests_wait	waited in vain for reads
@@ -104,6 +104,22 @@ removal_hangs		t_event removed		waited in vain for the volume to be removed
 removal_hangs		t_event interrupted	waited in vain for the volume to be removed
 no_wakeup		t_event new_table	waited in vain for w to be woken
 silent_stop		t_event copy_stops	waited in vain for w to be woken
+holds_reads		t_hold log_dies		hangs
+held_blocks_suspend	t_hold another_log	suspend v' hangs
+fails_held		t_hold another_log	write error
+held_blocks_suspend	t_hold no_log		suspend v' hangs
+fails_held		t_hold one_leg_left	write error
+leaks_held		t_hold same_table	writes done after
+drops_held		t_hold crosses_targets	sector [0-9]+ lost|none of our data
+redoes_on_old_table	t_hold crosses_targets	sector [0-9]+ lost
+redoes_only_the_piece	t_hold crosses_targets	sector [0-9]+ lost
+holds_unasked		t_hold without_the_word	hangs
+hides_block		t_hold table_is_told	table: '
+held_blocks_suspend	t_hold in_use_not_removed	suspend v' hangs
+held_blocks_suspend	t_hold waiter_repairs	waited in vain for the volume to be repaired
+leg_before_mark		t_hold power_cut	holds write [0-9]+
+stays_suspended		t_hold suspend_interrupted	the volume not to be suspended
+forgets_returned	t_hold comes_back_late	the suspend did not wait
 "
 
 LIB=$(cd "$(dirname "$0")" && pwd)

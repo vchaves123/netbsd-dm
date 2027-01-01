@@ -10,7 +10,12 @@
  *	fakedm wait name n		until the number of the last event is
  *					larger than n, as dmsetup does
  *	fakedm ls | halt
+ *	fakedm strict			from now on a write that cannot be
+ *					marked fails, as with the driver today,
+ *					and unlike what t_fail wants of it
  *	fakedm disk n ok|dead
+ *	fakedm disk n stall|pass	nothing gets done; "pass" lets what
+ *					waits by now go on, but nothing later
  *	fakedm disk n bad|refuse first count	cannot be read or written, or
  *						only not be written
  *
@@ -30,6 +35,9 @@
  *     so no leg can be given up either.  It is tried again in the end.
  *   - As long as the first leg is the one that will count, nobody must see what
  *     only the others have, or it would be gone later.
+ *   - With "block_on_error", a write that cannot be marked as the log has
+ *     failed is held.  A suspend hands it back, and it is done again, all of
+ *     it, on the table that is used by then.
  */
 
 #include <sys/types.h>
@@ -213,12 +221,14 @@ fake_pwrite(int fd, const void *buf, size_t len, off_t at)
 #define LOG_BITS	(WRONG("own_place") ? 2048 : 1024)	/* byte */
 #define RECORD_MAGIC	0x474f4c454b4146ULL
 #define RECORD_SIZE	4096			/* at the end of the disk */
+#define HELD		(-1)			/* not an errno */
 
 struct disk {
 	int fd;
 	uint64_t sectors;
 	bool dead;
-	bool stalled;				/* see log_header */
+	bool stalled;				/* see log_header and stall */
+	unsigned int passes;			/* let what waits go on */
 	uint64_t bad, nbad;			/* neither reads nor writes */
 	uint64_t refuse, nrefuse;		/* no writes */
 };
@@ -232,6 +242,7 @@ struct target {
 	int log;				/* its disk, or -1 */
 	uint64_t region;			/* sectors */
 	bool nosync;
+	bool block;				/* block_on_error */
 };
 
 struct table {
@@ -267,6 +278,7 @@ struct mirror {
 	bool copy_stopped;		/* for an error */
 	bool log_failed, stop;
 	bool log_unknown;		/* nobody may change it */
+	bool unreadable;		/* it was dead when loaded */
 	uint8_t *bits;			/* as they are on the log */
 	size_t nbits;			/* bytes */
 	bool recording;			/* "failed" is not on the log yet */
@@ -279,6 +291,8 @@ struct volume {
 	struct table now, next;
 	struct mirror *m[MAXTARGETS];
 	unsigned int open, inflight;
+	bool handing_back;		/* hold nothing */
+	unsigned int handbacks, resumes;
 	uint32_t events;		/* number of the last one */
 	unsigned int waiters;		/* for an event */
 	uint64_t generation;		/* the slot may be used again */
@@ -295,6 +309,7 @@ static struct disk disk[MAXDISKS];
 static unsigned int ndisks;
 static struct volume vol[MAXVOLUMES];
 static const char *mistake = "";
+static bool strict;			/* see "fakedm strict" */
 
 #define WRONG(what)	(strcmp(mistake, what) == 0)
 
@@ -367,6 +382,19 @@ moved(int fd, bool write, void *data, uint64_t at, uint64_t n)
 	    pread(fd, data, len, where)) == (ssize_t)len;
 }
 
+/* Wait as long as the disk does nothing. */
+static void
+stall(unsigned int n)
+{
+	unsigned int passes;
+
+	pthread_mutex_lock(&lock);
+	passes = disk[n].passes;
+	while (disk[n].stalled && disk[n].passes == passes)
+		pthread_cond_wait(&change, &lock);
+	pthread_mutex_unlock(&lock);
+}
+
 /* Of a request that touches a bad sector, the rest is done all the same. */
 static int
 disk_io(unsigned int n, bool write, uint8_t *data, uint64_t at, uint64_t count)
@@ -375,6 +403,7 @@ disk_io(unsigned int n, bool write, uint8_t *data, uint64_t at, uint64_t count)
 	uint64_t i;
 	int error = 0;
 
+	stall(n);
 	pthread_mutex_lock(&disk_lock);
 	d = disk[n];
 	pthread_mutex_unlock(&disk_lock);
@@ -522,6 +551,7 @@ log_read(struct mirror *m)
 	    pread(fd, &h, sizeof(h), 0) != sizeof(h) ||
 	    (h.magic != LOG_MAGIC && !WRONG("any_magic")) ||
 	    pread(fd, m->bits, m->nbits, LOG_BITS) != (ssize_t)m->nbits) {
+		m->unreadable = fd != -1 && disk[m->t->log].dead;
 		memset(m->same, m->t->nosync, m->nregions);
 		m->complete = m->t->nosync;
 		log_all(m);
@@ -610,13 +640,14 @@ not_same(struct mirror *m, uint64_t region)
 }
 
 static int
-mirror_write(struct mirror *m, uint8_t *data, uint64_t at, uint64_t n)
+mirror_write(struct mirror *m, uint8_t *data, uint64_t at, uint64_t n,
+    bool returned, unsigned int *seen)
 {
 	const struct target *t = m->t;
 	const uint64_t first = at / t->region, last = (at + n - 1) / t->region;
 	unsigned int i, tried, good = 0;
 	uint64_t r;
-	bool spoiled = false;
+	bool spoiled = false, new_mark = false;
 	int error = 0;
 
 	if (WRONG("half_request") && first != last)
@@ -625,10 +656,32 @@ mirror_write(struct mirror *m, uint8_t *data, uint64_t at, uint64_t n)
 	while (m->copying > first && m->copying <= last + 1 &&
 	    !WRONG("copy_race"))
 		pthread_cond_wait(&change, &lock);
-	for (r = first; r <= last; r++)
+	for (r = first; r <= last; r++) {
+		if (m->writers[r] == 0 && (m->same[r] || m->unreadable))
+			new_mark = true;
 		if (m->writers[r]++ == 0 && m->same[r] && !WRONG("log_late") &&
 		    !(WRONG("logs_first_only") && r != first))
 			log_region(m, r, 0);
+	}
+	if (m->log_failed && new_mark &&
+	    (t->block || WRONG("holds_unasked")) &&
+	    !(WRONG("leaks_held") && returned)) {
+		for (r = first; r <= last; r++)
+			m->writers[r]--;
+		*seen = m->v->handbacks;
+		pthread_cond_broadcast(&change);
+		pthread_mutex_unlock(&lock);
+		if (WRONG("leg_before_mark"))
+			disk_io(t->disk[0], true, data, t->at[0] + at, n);
+		return HELD;
+	}
+	if (m->log_failed && new_mark && strict) {
+		for (r = first; r <= last; r++)
+			m->writers[r]--;
+		pthread_cond_broadcast(&change);
+		pthread_mutex_unlock(&lock);
+		return EIO;
+	}
 	tried = all_legs(m) & ~m->failed;
 	if ((WRONG("one_leg") && m->complete) ||
 	    (WRONG("one_leg_without_log") && m->log_failed))
@@ -731,10 +784,19 @@ region_read(struct mirror *m, uint64_t region, uint8_t *data, uint64_t at,
 }
 
 static int
-mirror_read(struct mirror *m, uint8_t *data, uint64_t at, uint64_t n)
+mirror_read(struct mirror *m, uint8_t *data, uint64_t at, uint64_t n,
+    unsigned int *seen)
 {
 	uint64_t region, count;
 	int error, whole;
+	bool hold;
+
+	pthread_mutex_lock(&lock);
+	hold = WRONG("holds_reads") && m->t->block && m->log_failed;
+	*seen = m->v->handbacks;
+	pthread_mutex_unlock(&lock);
+	if (hold)
+		return HELD;
 
 	for (; n > 0; n -= count, at += count, data += count * SECTOR) {
 		region = at / m->t->region;
@@ -901,11 +963,19 @@ volume_io(struct volume *v, bool write, uint8_t *data, uint64_t at, uint64_t n)
 {
 	const struct table before = v->now;
 	const struct table *table = &v->now;
-	uint64_t count;
-	unsigned int i;
-	int error = 0;
-	bool waited = false;
+	uint8_t *const all = data;
+	const uint64_t from = at, length = n;
+	uint64_t count, held_at = 0, held_n = 0;
+	unsigned int i, seen = 0, resumes;
+	int error;
+	bool waited = false, returned = false, held;
 
+again:
+	data = all;
+	at = from;
+	n = length;
+	error = 0;
+	held = false;
 	pthread_mutex_lock(&lock);
 	while ((v->suspended && !WRONG("suspend_leaks")) ||
 	    (waited && WRONG("never_wakes"))) {
@@ -917,8 +987,15 @@ volume_io(struct volume *v, bool write, uint8_t *data, uint64_t at, uint64_t n)
 
 	if (WRONG("drops_waiting") && waited && write)
 		n = 0;
-	if (WRONG("old_table") && waited)
+	if ((WRONG("old_table") && waited) ||
+	    (WRONG("redoes_on_old_table") && returned))
 		table = &before;
+	if (WRONG("redoes_only_the_piece") && returned) {
+		data += (held_at - from) * SECTOR;
+		at = held_at;
+		n = held_n;
+	}
+	/* What is not held of a request is done, as in the driver. */
 	for (; n > 0 && error == 0; n -= count, at += count,
 	    data += count * SECTOR) {
 		const struct target *t = table->t;
@@ -933,28 +1010,90 @@ volume_io(struct volume *v, bool write, uint8_t *data, uint64_t at, uint64_t n)
 		if (!t->mirror)
 			error = disk_io(t->disk[0], write, data, t->at[0] + at -
 			    (WRONG("adds_start") ? 0 : t->start), count);
+		else if (v->m[i] == NULL)
+			error = EIO;
 		else if (write)
 			error = mirror_write(v->m[i], data, at - t->start,
-			    count);
+			    count, returned, &seen);
 		else
-			error = mirror_read(v->m[i], data, at - t->start, count);
+			error = mirror_read(v->m[i], data, at - t->start, count,
+			    &seen);
+		if (error == HELD) {
+			held = true;
+			held_at = at;
+			held_n = count;
+			error = 0;
+		}
 	}
 
 	pthread_mutex_lock(&lock);
+	while (held && !v->handing_back && v->handbacks == seen)
+		pthread_cond_wait(&change, &lock);
 	v->inflight--;
 	pthread_cond_broadcast(&change);
+	if (held && error == 0) {
+		returned = true;
+		resumes = v->resumes;
+		while (WRONG("forgets_returned") && !v->suspended &&
+		    v->resumes == resumes)
+			pthread_cond_wait(&change, &lock);
+		pthread_mutex_unlock(&lock);
+		if (WRONG("drops_held"))
+			return 0;
+		if (WRONG("fails_held"))
+			return EIO;
+		goto again;
+	}
 	pthread_mutex_unlock(&lock);
 	return error;
 }
 
+/* Has the other end gone, as after Ctrl-C? */
+static bool
+gone(int s)
+{
+	char c;
+
+	return recv(s, &c, 1, MSG_PEEK | MSG_DONTWAIT) == 0;
+}
+
+/* Wait on "change", but not for long.  With the lock held. */
 static void
-volume_suspend(struct volume *v)
+change_wait_a_while(void)
+{
+	struct timespec until;
+
+	clock_gettime(CLOCK_REALTIME, &until);
+	until.tv_nsec += 100000000;
+	if (until.tv_nsec >= 1000000000) {
+		until.tv_sec++;
+		until.tv_nsec -= 1000000000;
+	}
+	pthread_cond_timedwait(&change, &lock, &until);
+}
+
+/* "s" is who asked, if he may interrupt it, or -1. */
+static int
+volume_suspend(struct volume *v, int s)
 {
 
 	v->twice = v->suspended && WRONG("counts_suspends");
 	v->suspended = true;
-	while (v->inflight > 0 && !WRONG("suspend_leaks"))
-		pthread_cond_wait(&change, &lock);
+	if (!WRONG("held_blocks_suspend")) {
+		v->handing_back = true;
+		v->handbacks++;
+		pthread_cond_broadcast(&change);
+	}
+	while (v->inflight > 0 && !WRONG("suspend_leaks")) {
+		if (s >= 0 && gone(s)) {
+			v->handing_back = false;
+			v->suspended = WRONG("stays_suspended");
+			pthread_cond_broadcast(&change);
+			return EINTR;
+		}
+		change_wait_a_while();
+	}
+	return 0;
 }
 
 static void
@@ -981,7 +1120,7 @@ volume_resume(struct volume *v)
 	}
 	if (v->has_next) {
 		if (!v->suspended)
-			volume_suspend(v);
+			volume_suspend(v, -1);
 		volume_table_end(v);
 		v->now = v->next;
 		v->has_next = false;
@@ -992,7 +1131,8 @@ volume_resume(struct volume *v)
 				v->m[i] = mirror_begin(v, &v->now.t[i]);
 			}
 	}
-	v->suspended = false;
+	v->suspended = v->handing_back = false;
+	v->resumes++;
 	pthread_cond_broadcast(&change);
 }
 
@@ -1064,11 +1204,18 @@ parse_mirror(char **text, struct target *t)
 	} else if (strcmp(w, "core") != 0)
 		return false;
 	if (!number(text, &t->region) || t->region < 8 ||
-	    (t->region & (t->region - 1)) != 0 || n < 1 || n > 2)
+	    (t->region & (t->region - 1)) != 0 || n < 1 || n > 3)
 		return false;
-	if (n == 2 && ((w = word(text)) == NULL ||
-	    !(t->nosync = strcmp(w, "nosync") == 0)))
-		return false;
+	while (--n > 0) {
+		if ((w = word(text)) == NULL)
+			return false;
+		if (strcmp(w, "nosync") == 0)
+			t->nosync = true;
+		else if (strcmp(w, "block_on_error") == 0)
+			t->block = true;
+		else
+			return false;
+	}
 	if (!number(text, &legs) || legs < 2 || legs > MAXLEGS)
 		return false;
 	t->nlegs = (unsigned int)legs;
@@ -1178,6 +1325,8 @@ disk_command(char *args)
 		d->dead = true;
 	else if (strcmp(what, "stall") == 0)
 		d->stalled = true;
+	else if (strcmp(what, "pass") == 0)
+		d->passes++;
 	else if (!number(&args, &first) || !number(&args, &count))
 		error = EINVAL;
 	else if (strcmp(what, "bad") == 0) {
@@ -1189,6 +1338,7 @@ disk_command(char *args)
 	} else
 		error = EINVAL;
 	pthread_mutex_unlock(&disk_lock);
+	pthread_cond_broadcast(&change);
 	return error;
 }
 
@@ -1247,7 +1397,7 @@ volume_remove(struct volume *v)
 		return EBUSY;
 	while (v->waiters > 0 && WRONG("removal_hangs"))
 		pthread_cond_wait(&change, &lock);
-	volume_suspend(v);
+	volume_suspend(v, -1);
 	volume_table_end(v);
 	v->used = false;
 	v->suspended = false;
@@ -1257,7 +1407,7 @@ volume_remove(struct volume *v)
 }
 
 static int
-command(char *args, char *out, size_t size)
+command(int s, char *args, char *out, size_t size)
 {
 	char *rest = args, *what, *name;
 	struct volume *v;
@@ -1277,6 +1427,10 @@ command(char *args, char *out, size_t size)
 			snprintf(out, size, "No devices found\n");
 		return 0;
 	}
+	if (strcmp(what, "strict") == 0) {
+		strict = true;
+		return 0;
+	}
 	if (rest == NULL)
 		return EINVAL;
 	if (strcmp(what, "disk") == 0)
@@ -1290,13 +1444,19 @@ command(char *args, char *out, size_t size)
 	if (strcmp(what, "load") == 0)
 		return volume_load(v, rest);
 	if (strcmp(what, "suspend") == 0)
-		volume_suspend(v);
+		return volume_suspend(v, s);
 	else if (strcmp(what, "resume") == 0)
 		volume_resume(v);
 	else if (strcmp(what, "remove") == 0)
 		return volume_remove(v);
-	else if (strcmp(what, "table") == 0)
+	else if (strcmp(what, "table") == 0) {
+		char *word_at;
+
 		snprintf(out, size, "%s", v->now.text);
+		while (WRONG("hides_block") &&
+		    (word_at = strstr(out, " block_on_error")) != NULL)
+			memmove(word_at, word_at + 15, strlen(word_at + 15) + 1);
+	}
 	else if (strcmp(what, "status") == 0) {
 		for (i = 0; i < v->now.n; i++) {
 			len = strlen(out);
@@ -1310,15 +1470,6 @@ command(char *args, char *out, size_t size)
 	else
 		return EINVAL;
 	return 0;
-}
-
-/* Has the other end gone, as after Ctrl-C? */
-static bool
-gone(int s)
-{
-	char c;
-
-	return recv(s, &c, 1, MSG_PEEK | MSG_DONTWAIT) == 0;
 }
 
 /*
@@ -1406,7 +1557,7 @@ serve(void *arg)
 				*out = '\0';
 				a.error = volume_wait(s, (char *)data + 5);
 			} else
-				a.error = command((char *)data, out,
+				a.error = command(s, (char *)data, out,
 				    sizeof(out));
 			pthread_mutex_unlock(&lock);
 			a.len = a.error != 0 ? 0 : (uint32_t)strlen(out);
