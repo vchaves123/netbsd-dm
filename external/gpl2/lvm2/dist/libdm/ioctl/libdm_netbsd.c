@@ -164,6 +164,7 @@ nbsd_dm_dict_to_dmi(libdm_task_t task, const int cmd)
 			dmi->target_count = r;
 		break;
 
+	case DM_DEV_WAIT:	/* answers with the status */
 	case DM_TABLE_STATUS:
 		r = dm_table_status(task, dmi);
 		if (r >= 0)

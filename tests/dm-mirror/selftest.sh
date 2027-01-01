@@ -1419,7 +1419,7 @@ expect "commands past check.sh" "$(cd "$LIB" && grep -nE \
 #
 
 for f in external/gpl2/lvm2/README sys/dev/dm/a.c sys/modules/dm/Makefile \
-    sys/rump/dev/lib/libdm/b.h; do
+    sys/rump/dev/lib/libdm/b.h lib/libdm/c.h; do
 	mkdir -p "$W/src/${f%/*}"
 	echo "$f" >"$W/src/$f"
 done
@@ -1459,8 +1459,9 @@ for f in assert forget; do
 	    "status $([ $f = assert ]; echo $?);"
 done
 expect "the checksums of the sources" "$(driver sources)" \
-    "$(cd "$W/src" && cksum external/gpl2/lvm2/README sys/dev/dm/a.c \
-    sys/modules/dm/Makefile sys/rump/dev/lib/libdm/b.h | tr '\n' ';')status 0;"
+    "$(cd "$W/src" && cksum external/gpl2/lvm2/README lib/libdm/c.h \
+    sys/dev/dm/a.c sys/modules/dm/Makefile sys/rump/dev/lib/libdm/b.h |
+    tr '\n' ';')status 0;"
 
 #
 # run.sh, with tests that only print something.
@@ -1521,25 +1522,25 @@ rejects()
 }
 
 runs "all tests" "pass  t_suspend\.rump  *2 cases, 32 checks, [01] min" \
-    "0 PASS: all 19 tests"
-expect "they were all run" "$(sort -u "$W/order" | wc -l | tr -d ' ')" 19
+    "0 PASS: all 21 tests"
+expect "they were all run" "$(sort -u "$W/order" | wc -l | tr -d ' ')" 21
 expect "the tests of the tests" "$(grep -c '^PASS [sm]' "$W/out")" 2
-runs "the same again" "pass  t_suspend\.rump .*" "0 PASS: all 19 tests"
+runs "the same again" "pass  t_suspend\.rump .*" "0 PASS: all 21 tests"
 expect "the tests of the tests, again" "$(grep '^selftest' "$W/out")" \
     "selftest and mutants: passed before, with the same tests"
 echo '# changed' >>"$W/lib/check.sh"
-runs "other tests" "pass  t_suspend\.rump .*" "0 PASS: all 19 tests"
+runs "other tests" "pass  t_suspend\.rump .*" "0 PASS: all 21 tests"
 expect "the tests of the tests, after a change" \
     "$(grep -c '^PASS [sm]' "$W/out")" 2
 expect "what was tested" "$(cut -d ' ' -f 3 "$W/work/run/sources" |
-    tr '\n' ' ')" "external/gpl2/lvm2/README sys/dev/dm/a.c \
+    tr '\n' ' ')" "external/gpl2/lvm2/README lib/libdm/c.h sys/dev/dm/a.c \
 sys/modules/dm/Makefile sys/rump/dev/lib/libdm/b.h "
 runs "only one" "pass  t_plain .*" "3 PARTIAL: only 1 tests were run, .*" \
     t_plain
 runs "all of them, three times" "pass  t_suspend\.rump .*" \
-    "0 PASS: all 19 tests 3 times" -r 3
+    "0 PASS: all 21 tests 3 times" -r 3
 expect "each was run three times" \
-    "$(sort "$W/order" | uniq -c | awk '$1 == 3' | wc -l | tr -d ' ')" 19
+    "$(sort "$W/order" | uniq -c | awk '$1 == 3' | wc -l | tr -d ' ')" 21
 expect "a log for each round" "$(ls "$W"/work/run/t_plain.[123].log | wc -l |
     tr -d ' ')" 3
 runs "no rounds" "" "1 FAIL: not a number of rounds: '0'" -r 0 t_plain

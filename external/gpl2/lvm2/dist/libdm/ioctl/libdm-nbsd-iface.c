@@ -773,7 +773,9 @@ static int _flatten(struct dm_task *dmt, libdm_task_t task)
 
 	libdm_task_set_flags(task, flags);
 
-//	prop_dictionary_set_uint32(dm_dict, DM_IOCTL_EVENT, dmt->event_nr);
+	/* For other commands lvm keeps other things in the upper bits. */
+	if (dmt->type == DM_DEVICE_WAITEVENT)
+		libdm_task_set_event_num(dmt->event_nr, task);
 
 	if (dmt->newname)
 		libdm_dev_set_newname(dmt->newname, cmd);

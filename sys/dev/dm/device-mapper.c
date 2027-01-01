@@ -149,6 +149,7 @@ static const struct cmd_function {
 	{ .cmd = "reload",  .fn = dm_table_load_ioctl,    .allowed = 0 },
 	{ .cmd = "status",  .fn = dm_table_status_ioctl,  .allowed = 1 },
 	{ .cmd = "table",   .fn = dm_table_status_ioctl,  .allowed = 1 },
+	{ .cmd = "waitevent", .fn = dm_dev_wait_ioctl,    .allowed = 0 },
 	{ .cmd = NULL,      .fn = NULL,                   .allowed = 0 },
 };
 

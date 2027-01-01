@@ -131,6 +131,7 @@ struct mirror_read {
 };
 
 struct mirror_config {
+	dm_dev_t *dm_dev;		/* whom to tell of events */
 	unsigned int nlegs;
 	struct mirror_leg leg[MIRROR_MAX_LEGS];
 	dm_pdev_t *log;			/* NULL with the core log */
@@ -292,6 +293,7 @@ mirror_fail_leg(struct mirror_config *mc, unsigned int leg)
 		return;
 	mc->failed |= 1U << leg;
 	printf("dm mirror: %s failed\n", mc->leg[leg].pdev->udev_name);
+	dm_dev_event(mc->dm_dev);
 	cv_broadcast(&mc->cv);
 }
 
@@ -608,10 +610,11 @@ mirror_log_fail(struct mirror_config *mc)
 
 	KASSERT(mutex_owned(&mc->mtx));
 
-	if (!mc->log_failed)
-		printf("dm mirror: log device %s failed\n",
-		    mc->log->udev_name);
+	if (mc->log_failed)
+		return;
 	mc->log_failed = true;
+	printf("dm mirror: log device %s failed\n", mc->log->udev_name);
+	dm_dev_event(mc->dm_dev);
 }
 
 /* The bits of the regions in an image of the log. */
@@ -916,7 +919,10 @@ mirror_copy_next(struct mirror_config *mc, void *data)
 			printf("dm mirror: read error on %s, copy stopped\n",
 			    mc->leg[source].pdev->udev_name);
 			mutex_enter(&mc->mtx);
-			mc->copy_error = true;
+			if (!mc->copy_error) {
+				mc->copy_error = true;
+				dm_dev_event(mc->dm_dev);
+			}
 			mutex_exit(&mc->mtx);
 			break;
 		}
@@ -938,8 +944,10 @@ mirror_copy_next(struct mirror_config *mc, void *data)
 		for (region = first; region <= last; region++)
 			bit_put(mc->insync, region);
 		mc->nsynced += last - first + 1;
-		if (mc->nsynced == mc->nregions)
+		if (mc->nsynced == mc->nregions && !mc->initialized) {
 			mc->initialized = true;
+			dm_dev_event(mc->dm_dev);
+		}
 	}
 	mc->copy_first = MIRROR_NO_REGION;
 	mc->copy_last = 0;
@@ -1062,6 +1070,7 @@ dm_target_mirror_init(dm_table_entry_t *table_en, int argc, char **argv)
 		return EINVAL;
 
 	mc = kmem_zalloc(sizeof(*mc), KM_SLEEP);
+	mc->dm_dev = table_en->dm_dev;
 	mc->region_size = region_size;
 	mc->length = table_en->length;
 	mc->nregions = howmany(mc->length, region_size);

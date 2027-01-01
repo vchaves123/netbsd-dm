@@ -1,7 +1,7 @@
 # driver.sh: what is under test, and is it really that?  Sourced by the
 # environments of the tests.
 #
-# The driver, lvm, dmsetup and their library are taken from the object
+# The driver, lvm, dmsetup and their libraries are taken from the object
 # directory, so that nothing has to be installed, and so that it is not the
 # installed ones that get tested.  All functions say what is wrong.
 
@@ -12,8 +12,9 @@ KMOD=$OBJ/sys/modules/dm/dm.kmod
 RUMPLIB=$OBJ/sys/rump/dev/lib/libdm/librumpdev_dm.so
 LIBDM=$OBJ/external/gpl2/lvm2/lib/libdevmapper
 TOOLS=$OBJ/external/gpl2/lvm2/sbin
+DMLIB=$OBJ/lib/libdm
 
-export LD_LIBRARY_PATH="$LIBDM"
+export LD_LIBRARY_PATH="$LIBDM:$DMLIB"
 
 # up_to_date <product> <source>...: it exists, and nobody changed the sources
 # after it was built, or put other ones there, however old these are.
@@ -45,7 +46,7 @@ module_has_assertions()
 sources()
 {
 	(cd "$SRC" && find sys/dev/dm sys/modules/dm sys/rump/dev/lib/libdm \
-	    external/gpl2/lvm2 -type f | LC_ALL=C sort | xargs cksum)
+	    external/gpl2/lvm2 lib/libdm -type f | LC_ALL=C sort | xargs cksum)
 }
 
 module_up_to_date()
@@ -58,13 +59,17 @@ rump_up_to_date()
 	up_to_date "$RUMPLIB" "$SRC/sys/dev/dm" "$SRC/sys/rump/dev/lib/libdm"
 }
 
+# The tools have a copy of libdm in them, which comes before the shared one, so
+# they have to be as new as its sources as well.
 tools_up_to_date()
 {
-	local dist="$SRC/external/gpl2/lvm2/dist"
+	local dist="$SRC/external/gpl2/lvm2/dist" libdm="$SRC/lib/libdm"
 
-	up_to_date "$LIBDM/libdevmapper.so.1.0" "$dist/libdm" &&
-	    up_to_date "$TOOLS/dmsetup/dmsetup" "$dist/tools/dmsetup.c" &&
-	    up_to_date "$TOOLS/lvm/lvm" "$dist/tools" "$dist/lib"
+	up_to_date "$DMLIB/libdm.so.0.0" "$libdm" &&
+	    up_to_date "$LIBDM/libdevmapper.so.1.0" "$dist/libdm" &&
+	    up_to_date "$TOOLS/dmsetup/dmsetup" "$dist/tools/dmsetup.c" \
+	    "$libdm" &&
+	    up_to_date "$TOOLS/lvm/lvm" "$dist/tools" "$dist/lib" "$libdm"
 }
 
 # use_tools <directory>: put them there, for PATH.
@@ -76,6 +81,10 @@ use_tools()
 		ln -s "$TOOLS/$tool/$tool" "$1/$tool" || return 1
 		ldd "$1/$tool" | grep -q "=> $LIBDM/libdevmapper" || {
 			echo "$tool does not use the library in $LIBDM"
+			return 1
+		}
+		ldd "$1/$tool" | grep -q "=> $DMLIB/libdm\.so" || {
+			echo "$tool does not use the library in $DMLIB"
 			return 1
 		}
 	done

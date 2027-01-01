@@ -58,6 +58,9 @@ disable_dev(dm_dev_t *dmv)
 	TAILQ_REMOVE(&dm_dev_list, dmv, next_devlist);
 	mutex_enter(&dmv->dev_mtx);
 	mutex_exit(&dm_dev_mutex);
+	/* Who waits for an event holds a reference, so send him away. */
+	dmv->going = true;
+	cv_broadcast(&dmv->event_cv);
 	while (dmv->ref_cnt != 0)
 		cv_wait(&dmv->dev_cv, &dmv->dev_mtx);
 	mutex_exit(&dmv->dev_mtx);
@@ -288,6 +291,11 @@ dm_dev_destroy(void)
 
 		while (dmv->ref_cnt != 0)
 			cv_wait(&dmv->dev_cv, &dmv->dev_mtx);
+		/*
+		 * Not held while the tables are destroyed: a target stops its
+		 * thread then, which may be counting an event.
+		 */
+		mutex_exit(&dmv->dev_mtx);
 
 		/* Destroy active table first.  */
 		dm_table_destroy(&dmv->table_head, DM_TABLE_ACTIVE);
@@ -297,9 +305,9 @@ dm_dev_destroy(void)
 
 		dm_table_head_destroy(&dmv->table_head);
 
-		mutex_exit(&dmv->dev_mtx);
 		mutex_destroy(&dmv->dev_mtx);
 		cv_destroy(&dmv->dev_cv);
+		cv_destroy(&dmv->event_cv);
 
 		kmem_free(dmv, sizeof(dm_dev_t));
 	}
@@ -321,6 +329,7 @@ dm_dev_alloc(void)
 	dmv->diskp = kmem_zalloc(sizeof(struct disk), KM_SLEEP);
 	mutex_init(&dmv->io_mtx, MUTEX_DEFAULT, IPL_NONE);
 	cv_init(&dmv->io_cv, "dm_susp");
+	cv_init(&dmv->event_cv, "dm_event");
 	bufq_alloc(&dmv->deferred, "fcfs", 0);
 	return dmv;
 }
@@ -337,6 +346,7 @@ dm_dev_free(dm_dev_t *dmv)
 	mutex_destroy(&dmv->dev_mtx);
 	mutex_destroy(&dmv->diskp_mtx);
 	cv_destroy(&dmv->dev_cv);
+	cv_destroy(&dmv->event_cv);
 	bufq_free(dmv->deferred);
 	cv_destroy(&dmv->io_cv);
 	mutex_destroy(&dmv->io_mtx);
@@ -367,6 +377,20 @@ dm_dev_unbusy(dm_dev_t *dmv)
 	mutex_enter(&dmv->dev_mtx);
 	if (--dmv->ref_cnt == 0)
 		cv_broadcast(&dmv->dev_cv);
+	mutex_exit(&dmv->dev_mtx);
+}
+
+/*
+ * Something has happened to the device.  Count it and wake who waits for that.
+ * Does not sleep, and may be called with the lock of a target held.
+ */
+void
+dm_dev_event(dm_dev_t *dmv)
+{
+
+	mutex_enter(&dmv->dev_mtx);
+	dmv->event_nr++;
+	cv_broadcast(&dmv->event_cv);
 	mutex_exit(&dmv->dev_mtx);
 }
 

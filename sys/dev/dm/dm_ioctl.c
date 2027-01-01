@@ -112,6 +112,7 @@ uint32_t dm_dev_counter;
 
 static int dm_table_deps(dm_table_entry_t *, prop_array_t);
 static int dm_table_init(dm_target_t *, dm_table_entry_t *, char *);
+static void dm_dev_put_event_nr(dm_dev_t *, prop_dictionary_t);
 
 /*
  * Print flags sent to the kernel from libdevmapper.
@@ -153,6 +154,23 @@ dm_dbg_print_flags(uint32_t flags)
 		aprint_debug("dbg_flags: DM_NOFLUSH_FLAG set In\n");
 
 	return 0;
+}
+
+/*
+ * Tell the number of the last event.  Whoever also tells the state of the
+ * targets has to do this first: then the number can only be older than the
+ * state, and the worst that happens is one wakeup too many.
+ */
+static void
+dm_dev_put_event_nr(dm_dev_t *dmv, prop_dictionary_t dm_dict)
+{
+	uint32_t event_nr;
+
+	mutex_enter(&dmv->dev_mtx);
+	event_nr = dmv->event_nr;
+	mutex_exit(&dmv->dev_mtx);
+
+	prop_dictionary_set_uint32(dm_dict, DM_IOCTL_EVENT, event_nr);
 }
 
 /*
@@ -353,6 +371,14 @@ dm_dev_rename_ioctl(prop_dictionary_t dm_dict)
 	 */
 	strlcpy(dmv->name, n_name, DM_NAME_LEN);
 
+	/*
+	 * It stays.  dm_dev_rem() has sent away who was waiting, with an
+	 * error, but the next one may wait again.
+	 */
+	mutex_enter(&dmv->dev_mtx);
+	dmv->going = false;
+	mutex_exit(&dmv->dev_mtx);
+
 	prop_dictionary_set_uint32(dm_dict, DM_IOCTL_OPEN, dmv->table_head.io_cnt);
 	prop_dictionary_set_uint32(dm_dict, DM_IOCTL_MINOR, dmv->minor);
 	prop_dictionary_set_string(dm_dict, DM_IOCTL_UUID, dmv->uuid);
@@ -436,6 +462,7 @@ dm_dev_status_ioctl(prop_dictionary_t dm_dict)
 	}
 	dm_dbg_print_flags(dmv->flags);
 
+	dm_dev_put_event_nr(dmv, dm_dict);
 	prop_dictionary_set_uint32(dm_dict, DM_IOCTL_OPEN, dmv->table_head.io_cnt);
 	prop_dictionary_set_uint32(dm_dict, DM_IOCTL_MINOR, dmv->minor);
 	prop_dictionary_set_string(dm_dict, DM_IOCTL_UUID, dmv->uuid);
@@ -462,6 +489,56 @@ dm_dev_status_ioctl(prop_dictionary_t dm_dict)
 	dm_dev_unbusy(dmv);
 
 	return 0;
+}
+
+/*
+ * Sleep until the number of the last event is larger than the given one, and
+ * then tell the status of the table.  No other lock than dev_mtx is held while
+ * asleep.
+ */
+int
+dm_dev_wait_ioctl(prop_dictionary_t dm_dict)
+{
+	dm_dev_t *dmv;
+	const char *name, *uuid;
+	uint32_t flags, minor, wanted;
+	bool going;
+	int error;
+
+	name = NULL;
+	uuid = NULL;
+	flags = 0;
+	minor = 0;
+	wanted = 0;
+	error = 0;
+
+	prop_dictionary_get_string(dm_dict, DM_IOCTL_NAME, &name);
+	prop_dictionary_get_string(dm_dict, DM_IOCTL_UUID, &uuid);
+	prop_dictionary_get_uint32(dm_dict, DM_IOCTL_FLAGS, &flags);
+	prop_dictionary_get_uint32(dm_dict, DM_IOCTL_MINOR, &minor);
+	prop_dictionary_get_uint32(dm_dict, DM_IOCTL_EVENT, &wanted);
+
+	if ((dmv = dm_dev_lookup(name, uuid, minor)) == NULL) {
+		DM_REMOVE_FLAG(flags, DM_EXISTS_FLAG);
+		return ENOENT;
+	}
+
+	mutex_enter(&dmv->dev_mtx);
+	/* The difference is taken so that the number may wrap around. */
+	while (error == 0 && !dmv->going &&
+	    (int32_t)(dmv->event_nr - wanted) <= 0)
+		error = cv_wait_sig(&dmv->event_cv, &dmv->dev_mtx);
+	going = dmv->going;
+	mutex_exit(&dmv->dev_mtx);
+	dm_dev_unbusy(dmv);
+
+	if (error)
+		return error == ERESTART ? EINTR : error;
+	/* Not ENOENT, which dmioctl() hides from the caller. */
+	if (going)
+		return ENXIO;
+
+	return dm_table_status_ioctl(dm_dict);
 }
 
 /*
@@ -979,6 +1056,8 @@ dm_table_status_ioctl(prop_dictionary_t dm_dict)
 		DM_ADD_FLAG(flags, DM_SUSPEND_FLAG);
 
 	prop_dictionary_set_uint32(dm_dict, DM_IOCTL_MINOR, dmv->minor);
+	/* Before the state of the targets is looked at. */
+	dm_dev_put_event_nr(dmv, dm_dict);
 
 	aprint_debug("Status of device tables: %s--%d\n",
 	    name, dmv->table_head.cur_active_table);

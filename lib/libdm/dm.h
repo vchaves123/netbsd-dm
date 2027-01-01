@@ -96,6 +96,7 @@ void libdm_task_del_nocount_flag(libdm_task_t);
 uint32_t libdm_task_get_target_num(libdm_task_t);
 int32_t libdm_task_get_open_num(libdm_task_t);
 uint32_t libdm_task_get_event_num(libdm_task_t);
+void libdm_task_set_event_num(uint32_t, libdm_task_t);
 
 int libdm_task_set_cmd(libdm_cmd_t, libdm_task_t);
 libdm_cmd_t libdm_task_get_cmd(libdm_task_t);

@@ -77,6 +77,7 @@ the log of each round stays in `run`, and the files of those that failed are in
 | G15 | Volumes without a mirror work as before. | `t_suspend` `t_plain` |
 | G16 | A sector that cannot be read is taken from the other copy.  If there is none, only that sector is lost, and `pvmove` says that it cannot go on. | `t_fail` `t_refusing` `t_pvmove` |
 | G17 | The bitmap on the disk is the one of LVM2 on Linux. | `t_bitmap` |
+| G18 | Who waits for an event of a volume, such as a disk that fails or a copy that stops, is woken, and then sees it. | `t_event` |
 
 Some of this is a decision, and others are possible:
 
@@ -109,7 +110,8 @@ The tests are tested as well, and `run.sh` does nothing before that has worked:
   as a command that hangs, a sector that is stale, a check that was not made, or
   a driver that was built from other sources.
 - `mutants.sh` runs `t_suspend`, `t_mirror`, `t_bitmap`, `t_crash`, `t_size`,
-  `t_fail` and `t_refusing` with `fakedm`, a program that does what the driver has to do.
+  `t_fail`, `t_refusing` and `t_event` with `fakedm`, a program that does what
+  the driver has to do.
   They have to pass.  Then it makes one mistake after the other, and each time
   the right case has to fail, for the right reason.
 

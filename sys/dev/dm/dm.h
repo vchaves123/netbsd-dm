@@ -141,7 +141,16 @@ typedef struct dm_dev {
 	kmutex_t dev_mtx; /* mutex for general device lock */
 	kcondvar_t dev_cv; /* cv for between ioctl synchronisation */
 
+	/*
+	 * Who waits for an event sleeps on event_cv.  event_nr counts the
+	 * events and going says that the device is being taken away.  All
+	 * three are protected by dev_mtx.  dev_mtx may be taken while the
+	 * lock of a target is held, never the other way round.
+	 */
+	kcondvar_t event_cv;
 	uint32_t event_nr;
+	bool going;
+
 	uint32_t ref_cnt;
 
 	dm_table_head_t table_head;
@@ -234,6 +243,7 @@ int dm_dev_rename_ioctl(prop_dictionary_t);
 int dm_dev_resume_ioctl(prop_dictionary_t);
 int dm_dev_status_ioctl(prop_dictionary_t);
 int dm_dev_suspend_ioctl(prop_dictionary_t);
+int dm_dev_wait_ioctl(prop_dictionary_t);
 
 int dm_check_version(prop_dictionary_t);
 int dm_list_versions_ioctl(prop_dictionary_t);
@@ -345,6 +355,7 @@ dm_dev_t* dm_dev_alloc(void);
 void dm_dev_busy(dm_dev_t *);
 int dm_dev_destroy(void);
 dm_dev_t* dm_dev_detach(device_t);
+void dm_dev_event(dm_dev_t *);
 int dm_dev_free(dm_dev_t *);
 int dm_dev_init(void);
 int dm_dev_insert(dm_dev_t *);

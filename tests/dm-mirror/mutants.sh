@@ -10,7 +10,7 @@
 
 set -u
 
-TESTS="t_suspend t_mirror t_bitmap t_crash t_size t_fail t_refusing"
+TESTS="t_suspend t_mirror t_bitmap t_crash t_size t_fail t_refusing t_event"
 LIST="
 suspend_leaks		t_suspend requests_wait	reads and writes done after 3 s
 never_wakes		t_suspend requests_wait	waited in vain for reads
@@ -92,6 +92,18 @@ only_first		t_fail bad_sector_after_a_crash	read error
 hides_write_errors	t_refusing log_on_disk	wrong: sector
 acks_without_source	t_refusing log_in_memory	wrong: sector|read error at
 hides_write_errors	t_refusing new_copy	waited in vain for v to be 'AD A'
+returns_at_once		t_event waits		w does not wait
+event_too_early		t_event second_copy_dies	what w saw: '[0-9]+ [0-9]+ AA A'
+no_wakeup		t_event second_copy_dies	waited in vain for w to be woken
+no_event		t_event log_dies	waited in vain for w to be woken
+no_wakeup		t_event copy_finished	waited in vain for w to be woken
+no_event		t_event was_earlier	' hangs
+wakes_one		t_event two_waiters	waited in vain for w[12] to be woken
+returns_at_once		t_event two_events	w1 does not wait
+removal_hangs		t_event removed		waited in vain for the volume to be removed
+removal_hangs		t_event interrupted	waited in vain for the volume to be removed
+no_wakeup		t_event new_table	waited in vain for w to be woken
+silent_stop		t_event copy_stops	waited in vain for w to be woken
 "
 
 LIB=$(cd "$(dirname "$0")" && pwd)

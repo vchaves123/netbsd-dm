@@ -6,7 +6,9 @@
  *	fakedm server [-m mistake] disk ...	the "kernel"; disks are files
  *	fakedm create|load name file		as dmsetup does
  *	fakedm suspend|resume|remove|status|table name
- *	fakedm info -c --noheadings -o attr name
+ *	fakedm info -c --noheadings -o attr|events name
+ *	fakedm wait name n		until the number of the last event is
+ *					larger than n, as dmsetup does
  *	fakedm ls | halt
  *	fakedm disk n ok|dead
  *	fakedm disk n bad|refuse first count	cannot be read or written, or
@@ -262,6 +264,7 @@ struct mirror {
 	uint64_t copying;		/* region + 1, or 0 */
 	unsigned int failed;		/* legs that have missed something */
 	bool complete;			/* all was the same once */
+	bool copy_stopped;		/* for an error */
 	bool log_failed, stop;
 	bool log_unknown;		/* nobody may change it */
 	uint8_t *bits;			/* as they are on the log */
@@ -276,11 +279,17 @@ struct volume {
 	struct table now, next;
 	struct mirror *m[MAXTARGETS];
 	unsigned int open, inflight;
+	uint32_t events;		/* number of the last one */
+	unsigned int waiters;		/* for an event */
+	uint64_t generation;		/* the slot may be used again */
 };
 
 /* Everything but the disks is protected by "lock"; "change" is for any change. */
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t change = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t woken = PTHREAD_COND_INITIALIZER;	/* who waits */
+static unsigned int wakeups;	/* how often "woken" was signalled */
+static uint64_t volumes_made;
 static pthread_mutex_t disk_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct disk disk[MAXDISKS];
 static unsigned int ndisks;
@@ -307,6 +316,34 @@ smaller(uint64_t a, uint64_t b)
 {
 
 	return a < b ? a : b;
+}
+
+/*
+ * Events, such as a leg that fails.  With the lock held.
+ */
+
+static void
+wake_all(void)
+{
+
+	wakeups++;
+	pthread_cond_broadcast(&woken);
+}
+
+static void
+event(struct volume *v)
+{
+
+	if (WRONG("no_event"))
+		return;
+	v->events++;
+	if (WRONG("no_wakeup"))
+		return;
+	/* Not counted for "wakes_one", or the others would look again too. */
+	if (WRONG("wakes_one"))
+		pthread_cond_signal(&woken);
+	else
+		wake_all();
 }
 
 /*
@@ -385,6 +422,7 @@ log_write(struct mirror *m, const void *data, size_t len, uint64_t at)
 	if (!ok && !m->log_failed) {
 		say("dm mirror: log device 0:%d failed\n", m->t->log);
 		m->log_failed = true;
+		event(m->v);
 	}
 	return ok;
 }
@@ -532,8 +570,15 @@ all_legs(const struct mirror *m)
 static bool
 give_up(struct mirror *m, unsigned int legs)
 {
+	const unsigned int news = legs & ~m->failed;
 	unsigned int i;
 
+	if (WRONG("event_too_early") && news != 0) {
+		event(m->v);
+		pthread_mutex_unlock(&lock);
+		usleep(500000);
+		pthread_mutex_lock(&lock);
+	}
 	if ((legs & 1) != 0 && (!m->complete || m->t->log < 0) &&
 	    !WRONG("acks_without_source"))
 		return false;
@@ -549,6 +594,8 @@ give_up(struct mirror *m, unsigned int legs)
 	for (i = 0; i < m->t->nlegs; i++)
 		if ((legs & 1U << i) != 0)
 			say("dm mirror: 0:%u failed\n", m->t->disk[i]);
+	if (news != 0 && !WRONG("event_too_early"))
+		event(m->v);
 	return true;
 }
 
@@ -773,6 +820,11 @@ copier(void *arg)
 			say("dm mirror: read error on 0:%u, copy stopped\n",
 			    m->t->disk[0]);
 			m->hopeless[r] = 1;
+			if (!m->copy_stopped) {
+				m->copy_stopped = true;
+				if (!WRONG("silent_stop"))
+					event(m->v);
+			}
 		} else if (bad != 0 && !give_up(m, (unsigned int)bad))
 			m->hopeless[r] = 1;
 		else if (!m->same[r]) {
@@ -784,6 +836,7 @@ copier(void *arg)
 			    m->failed == 0) {
 				m->complete = true;
 				log_header(m);
+				event(m->v);
 			}
 		}
 		m->copying = 0;
@@ -1097,7 +1150,8 @@ status_line(const struct volume *v, unsigned int n, char *out, size_t size)
 	    " 1 ", copied, m->nregions);
 	for (i = 0; i < t->nlegs; i++)
 		out[len++] = (m->failed & 1U << i) != 0 &&
-		    !WRONG("claims_health") ? 'D' : 'A';
+		    !WRONG("claims_health") ? 'D' :
+		    i == 0 && m->copy_stopped ? 'R' : 'A';
 	if (t->log < 0)
 		snprintf(out + len, size - len, " 1 core\n");
 	else
@@ -1152,6 +1206,7 @@ volume_create(const char *name, const char *text)
 		return ENOSPC;
 	v = &vol[i];
 	memset(v, 0, sizeof(*v));
+	v->generation = ++volumes_made;
 	if (!parse_table(text, &v->next))
 		return EINVAL;
 	snprintf(v->name, sizeof(v->name), "%s", name);
@@ -1190,11 +1245,14 @@ volume_remove(struct volume *v)
 		continue;
 	if (v->open > 0 && !WRONG("removes_in_use"))
 		return EBUSY;
+	while (v->waiters > 0 && WRONG("removal_hangs"))
+		pthread_cond_wait(&change, &lock);
 	volume_suspend(v);
 	volume_table_end(v);
 	v->used = false;
 	v->suspended = false;
 	pthread_cond_broadcast(&change);
+	wake_all();
 	return 0;
 }
 
@@ -1244,12 +1302,78 @@ command(char *args, char *out, size_t size)
 			len = strlen(out);
 			status_line(v, i, out + len, size - len);
 		}
-	} else if (strcmp(what, "info") == 0)
+	} else if (strcmp(what, "events") == 0)
+		snprintf(out, size, "%" PRIu32 "\n", v->events);
+	else if (strcmp(what, "info") == 0)
 		snprintf(out, size, "L%c%cw\n", v->has_next ? 'I' : '-',
 		    v->suspended ? 's' : '-');
 	else
 		return EINVAL;
 	return 0;
+}
+
+/* Has the other end gone, as after Ctrl-C? */
+static bool
+gone(int s)
+{
+	char c;
+
+	return recv(s, &c, 1, MSG_PEEK | MSG_DONTWAIT) == 0;
+}
+
+/*
+ * "name\nnumber\n": sleep until there is a later event.  With the lock held.
+ */
+static int
+volume_wait(int s, char *args)
+{
+	const char *name = strsep(&args, "\n");
+	struct volume *v = volume_find(name);
+	struct timespec until;
+	uint64_t generation;
+	uint32_t wanted;
+	unsigned int seen;
+	int error = 0;
+
+	if (v == NULL || args == NULL)
+		return ENXIO;
+	wanted = (uint32_t)strtoul(args, NULL, 10);
+	if (WRONG("returns_at_once"))
+		return 0;
+	generation = v->generation;
+	v->waiters++;
+	while (error == 0) {
+		if (!v->used || v->generation != generation)
+			error = ENXIO;
+		else if ((int32_t)(v->events - wanted) > 0)
+			break;
+		else {
+			/*
+			 * Only a wakeup makes it look again, so that one that
+			 * is missing is not made up for.  One that comes as the
+			 * time is up gives ETIMEDOUT, hence the count.
+			 */
+			seen = wakeups;
+			while (seen == wakeups) {
+				clock_gettime(CLOCK_REALTIME, &until);
+				until.tv_nsec += 100000000;
+				if (until.tv_nsec >= 1000000000) {
+					until.tv_sec++;
+					until.tv_nsec -= 1000000000;
+				}
+				if (pthread_cond_timedwait(&woken, &lock,
+				    &until) != ETIMEDOUT)
+					break;
+				if (gone(s) && !WRONG("removal_hangs")) {
+					error = EINTR;
+					break;
+				}
+			}
+		}
+	}
+	v->waiters--;
+	pthread_cond_broadcast(&change);
+	return error;
 }
 
 /*
@@ -1278,7 +1402,12 @@ serve(void *arg)
 				exit(0);
 			}
 			pthread_mutex_lock(&lock);
-			a.error = command((char *)data, out, sizeof(out));
+			if (strncmp((char *)data, "wait\n", 5) == 0) {
+				*out = '\0';
+				a.error = volume_wait(s, (char *)data + 5);
+			} else
+				a.error = command((char *)data, out,
+				    sizeof(out));
 			pthread_mutex_unlock(&lock);
 			a.len = a.error != 0 ? 0 : (uint32_t)strlen(out);
 			break;
@@ -1360,6 +1489,14 @@ compose(int argc, char **argv, char *text, size_t size)
 	}
 	if (argc == 2)
 		return (size_t)snprintf(text, size, "%s", what);
+	if (strcmp(what, "wait") == 0) {
+		if (argc != 4)
+			errx(1, "%s needs a name and a number", what);
+		return (size_t)snprintf(text, size, "%s\n%s\n%s\n", what,
+		    argv[2], argv[3]);
+	}
+	if (strcmp(what, "info") == 0 && strcmp(argv[argc - 2], "events") == 0)
+		what = "events";
 	if (strcmp(what, "create") != 0 && strcmp(what, "load") != 0)
 		return (size_t)snprintf(text, size, "%s\n%s\n", what, name);
 	if (argc != 4 || (f = fopen(argv[3], "r")) == NULL)

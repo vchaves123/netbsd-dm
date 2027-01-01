@@ -97,6 +97,7 @@ struct cmd_version cmd_ver[] = {
 	{"reload", {4, 0, 0}},
 	{"status", {4, 0, 0}},
 	{"table",  {4, 0, 0}},
+	{"waitevent", {4, 0, 0}},
 	/* NetBSD device-mapper command extension goes here */
 	{NULL, {0, 0, 0}}
 };
@@ -495,10 +496,21 @@ libdm_task_get_open_num(libdm_task_t libdm_task)
 	return count;
 }
 
+/* The event that "waitevent" has to wait for a later one than. */
+void
+libdm_task_set_event_num(uint32_t event, libdm_task_t libdm_task)
+{
+
+	(void)prop_dictionary_set_uint32(libdm_task->ldm_task,
+	    DM_IOCTL_EVENT, event);
+}
+
 uint32_t
 libdm_task_get_event_num(libdm_task_t libdm_task)
 {
 	uint32_t event;
+
+	event = 0;
 
 	(void)prop_dictionary_get_uint32(libdm_task->ldm_task,
 	    DM_IOCTL_EVENT, &event);
