@@ -15,8 +15,9 @@ The first commit of each imported file is the unmodified original.
 
 ## Limitations
 
-- No `dmeventd`: a failed disk is shown by `dmsetup status` and on the
-  console, and replacing it is manual.
+- `dmeventd` can be built (see below), but nothing is done yet about a failed
+  disk: it is shown by `dmsetup status` and on the console, and replacing it is
+  manual.
 - Tested on one amd64 virtual machine, mostly on file-backed `vnd` disks; one
   migration under load ran on its two SCSI disks.
 - After an unclean shutdown only the regions marked in the log are copied.
@@ -37,9 +38,9 @@ The first commit of each imported file is the unmodified original.
 
 | Path | Change |
 | --- | --- |
-| `sys/dev/dm` | suspend/resume, stacked devices, mirror target |
+| `sys/dev/dm` | suspend/resume, stacked devices, mirror target, events, names in answers by uuid |
 | `sys/modules/dm`, `sys/rump/dev/lib/libdm` | build the mirror target |
-| `external/gpl2/lvm2` | dependency numbers and mirror log header |
+| `external/gpl2/lvm2` | dependency numbers, mirror log header, build of `dmeventd` |
 | `tests/dm-mirror` | tests, and tests of the tests |
 
 ## Build
@@ -55,6 +56,24 @@ cd /usr/src/external/gpl2/lvm2 && make obj dependall
 Installing is `make install` in the same two directories, followed by a
 reboot.  The install step has not been tested; the tests load the module
 with `modload` and run the new `lvm` from the object directory.
+
+### dmeventd
+
+The daemon, its client library, the mirror plugin and an `lvm` that hands volumes
+over to the daemon are built only on request.  Without it the build is the same
+as before:
+
+```sh
+cd /usr/src/external/gpl2/lvm2 && make LVM2_DMEVENTD=yes obj dependall
+```
+
+An `lvm` built this way starts `/sbin/dmeventd` when it needs it.  The places
+of the daemon and of its files can be set with `LVM2_DMEVENTD_PATH`,
+`LVM2_DMEVENTD_PIDFILE`, `LVM2_DMEVENTD_FIFO_CLIENT` and
+`LVM2_DMEVENTD_FIFO_SERVER`.  `tests/dm-mirror/t_daemon.sh` needs such a build
+with `LVM2_DMEVENTD_PATH` set to the daemon in the object directory; `run.sh`
+fails it with a build without.  The new files are not in the sets of the
+distribution, and installing them has not been tested.
 
 ## Tests
 

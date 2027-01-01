@@ -5,7 +5,8 @@
 #	disks <how many> <MiB>	new disks, with the power on
 #	dev <n>			disk n, as the driver knows it
 #	disk <n>		disk n for a program, past the driver
-#	vol <name> <line>...	make a volume with this table
+#	vol <name> <line>...	make a volume with this table, and with the
+#				uuid $UUID if that is set
 #	vol_gone <name>		remove it
 #	node <name>		its raw device
 #	exists <name>		is it there?  (predicate)

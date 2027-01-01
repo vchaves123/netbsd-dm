@@ -115,7 +115,7 @@ int dm_event_handler_set_uuid(struct dm_event_handler *dmevh, const char *uuid)
 	_dm_event_handler_clear_dev_info(dmevh);
 
 	dmevh->uuid = dm_strdup(uuid);
-	if (!dmevh->dev_name)
+	if (!dmevh->uuid)
 		return -ENOMEM;
 	return 0;
 }
@@ -439,7 +439,8 @@ static int _start_daemon(struct dm_event_fifos *fifos)
 		log_error("Unable to fork.");
 
 	else if (!pid) {
-		execvp(DMEVENTD_PATH, NULL);
+		/* NetBSD does not take an empty argument list. */
+		execvp(DMEVENTD_PATH, (char *[]){ __UNCONST("dmeventd"), NULL });
 		_exit(EXIT_FAILURE);
 	} else {
 		if (waitpid(pid, &status, 0) < 0)
@@ -479,8 +480,17 @@ static int _init_client(struct dm_event_fifos *fifos)
 	}
 
 	/* Lock out anyone else trying to do communication with the daemon. */
-	if (flock(fifos->server, LOCK_EX) < 0) {
-		log_error("%s: flock %s", __func__, fifos->server_path);
+	/*
+	 * NetBSD has no locks on a fifo (EINVAL), so a file next to it is
+	 * locked instead.
+	 */
+	fifos->lock = open(DM_EVENT_FIFO_SERVER ".lock",
+	    O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+	if (fifos->lock < 0 || flock(fifos->lock, LOCK_EX) < 0) {
+		log_error("%s: flock %s.lock: %s", __func__, fifos->server_path,
+		    strerror(errno));
+		if (fifos->lock >= 0)
+			close(fifos->lock);
 		close(fifos->server);
 		return 0;
 	}
@@ -489,6 +499,7 @@ static int _init_client(struct dm_event_fifos *fifos)
 	if ((fifos->client = open(fifos->client_path, O_RDWR | O_NONBLOCK)) < 0) {
 		log_error("%s: Can't open client fifo %s: %s",
 			  __func__, fifos->client_path, strerror(errno));
+		close(fifos->lock);
 		close(fifos->server);
 		stack;
 		return 0;
@@ -499,9 +510,8 @@ static int _init_client(struct dm_event_fifos *fifos)
 
 static void _dtr_client(struct dm_event_fifos *fifos)
 {
-	if (flock(fifos->server, LOCK_UN))
-		log_error("flock unlock %s", fifos->server_path);
-
+	/* Closing it lets go of the lock. */
+	close(fifos->lock);
 	close(fifos->client);
 	close(fifos->server);
 }

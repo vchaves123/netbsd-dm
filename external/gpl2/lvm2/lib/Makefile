@@ -2,4 +2,10 @@
 
 SUBDIR=	libdevmapper liblvm 
 
+.include <bsd.own.mk>
+
+.if ${LVM2_DMEVENTD:Uno} == "yes"
+SUBDIR+=	.WAIT libdevmapper-event .WAIT dmeventd-mirror
+.endif
+
 .include <bsd.subdir.mk>

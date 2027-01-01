@@ -7,6 +7,14 @@ NOLINT=		#defined
 
 .include "../../lvm2tools.mk"
 
+# The plugin of dmeventd is a shared library with this one in it.
+.if ${LVM2_DMEVENTD} == "yes"
+LIBISPRIVATE=	pic
+MKPICLIB=	yes
+# For get_shared_library_path(), which finds the plugin.
+SRCS+=		sharedlib.c
+.endif
+
 LIB=		lvm
 
 .include <bsd.own.mk>

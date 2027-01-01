@@ -4,6 +4,8 @@
 # Needs root, vnd0 to vnd3, no ccd, and no other use of the driver, as it is loaded
 # again for every test, and all messages of the kernel are looked at.  So there
 # can be only one test of this kind at a time, wherever its directory is.
+# A test may name a function to be called as well: AFTER_CHECK at the end of
+# env_check, BEFORE_END at the start of env_end.
 # Between each vnd and the volumes is a linear device, diskN, which can be made to
 # fail, to have bad sectors, and to come back.
 
@@ -38,6 +40,7 @@ env_check()
 	[ -z "$why" ] || die "this is not a device: $why"
 	remove_group_dir || die "/dev/dmtest is in the way"
 	machine_state >"$T/state" || die "cannot tell the state of the machine"
+	${AFTER_CHECK:-:}
 }
 
 # A case that dies halfway leaves the links of lvm in /dev/dmtest behind, and
@@ -95,6 +98,7 @@ env_end()
 {
 	local pass i name
 
+	${BEFORE_END:-:}
 	pkill -9 -x lvm
 	touch "$C/volumes"
 	for pass in 1 2 3 4 5 6; do
@@ -318,7 +322,7 @@ _volume()
 	shift
 	table "$@"
 	echo "$name" >>"$C/volumes"
-	dm create "$name" "$C/table"
+	dm create "$name" ${UUID:+-u "$UUID"} "$C/table"
 }
 
 vol()

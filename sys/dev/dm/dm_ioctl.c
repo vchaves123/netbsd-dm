@@ -465,6 +465,8 @@ dm_dev_status_ioctl(prop_dictionary_t dm_dict)
 	dm_dev_put_event_nr(dmv, dm_dict);
 	prop_dictionary_set_uint32(dm_dict, DM_IOCTL_OPEN, dmv->table_head.io_cnt);
 	prop_dictionary_set_uint32(dm_dict, DM_IOCTL_MINOR, dmv->minor);
+	/* A rename waits until our reference is gone. */
+	prop_dictionary_set_string(dm_dict, DM_IOCTL_NAME, dmv->name);
 	prop_dictionary_set_string(dm_dict, DM_IOCTL_UUID, dmv->uuid);
 
 	if (dmv->flags & DM_SUSPEND_FLAG)
@@ -1112,6 +1114,12 @@ dm_table_status_ioctl(prop_dictionary_t dm_dict)
 	}
 
 	dm_table_release(&dmv->table_head, table_type);
+	/*
+	 * Who has asked by uuid learns the name here.  The local "name" and
+	 * "uuid" belong to the dictionary, and are not to be used after this.
+	 */
+	prop_dictionary_set_string(dm_dict, DM_IOCTL_NAME, dmv->name);
+	prop_dictionary_set_string(dm_dict, DM_IOCTL_UUID, dmv->uuid);
 	dm_dev_unbusy(dmv);
 
 	prop_dictionary_set_uint32(dm_dict, DM_IOCTL_FLAGS, flags);

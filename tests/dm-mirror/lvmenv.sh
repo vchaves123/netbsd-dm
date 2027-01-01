@@ -24,6 +24,8 @@
 #	raw <name>		the raw device of a logical volume
 #	dmname <name>		what dmsetup calls it
 
+# A test may name a function in AFTER_LVM that env_finish calls at its end.
+
 ON=
 . "${LIB:-$(dirname "$0")}/kernelenv.sh"
 
@@ -334,6 +336,7 @@ env_finish()
 		i=$((i + 1))
 	done
 	[ -z "$TRAY" ] || tray_gone
+	${AFTER_LVM:-:}
 }
 
 dm_names()

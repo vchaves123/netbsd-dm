@@ -2,4 +2,10 @@
 
 SUBDIR= dmsetup	lvm
 
+.include <bsd.own.mk>
+
+.if ${LVM2_DMEVENTD:Uno} == "yes"
+SUBDIR+=	dmeventd
+.endif
+
 .include <bsd.subdir.mk>

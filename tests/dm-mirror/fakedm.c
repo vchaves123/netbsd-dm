@@ -5,8 +5,12 @@
  *
  *	fakedm server [-m mistake] disk ...	the "kernel"; disks are files
  *	fakedm create|load name file		as dmsetup does
+ *					create takes "-u uuid" as well
  *	fakedm suspend|resume|remove|status|table name
- *	fakedm info -c --noheadings -o attr|events name
+ *	fakedm rename name new_name
+ *	fakedm info -c --noheadings -o attr|events|name name
+ *					"-u uuid" may stand for the name; "-v" makes
+ *					"status" and "wait" say "Name:" as dmsetup does
  *	fakedm wait name n		until the number of the last event is
  *					larger than n, as dmsetup does
  *	fakedm ls | halt
@@ -275,6 +279,7 @@ struct mirror {
 struct volume {
 	bool used, suspended, twice, has_next;
 	char name[32];
+	char uuid[64];
 	struct table now, next;
 	struct mirror *m[MAXTARGETS];
 	unsigned int open, inflight;
@@ -1136,7 +1141,9 @@ volume_find(const char *name)
 	unsigned int i;
 
 	for (i = 0; i < MAXVOLUMES; i++)
-		if (vol[i].used && strcmp(vol[i].name, name) == 0)
+		if (vol[i].used && (name[0] == '='
+		    ? strcmp(vol[i].uuid, name + 1) == 0
+		    : strcmp(vol[i].name, name) == 0))
 			return &vol[i];
 	return NULL;
 }
@@ -1342,7 +1349,7 @@ disk_command(char *args)
 }
 
 static int
-volume_create(const char *name, const char *text)
+volume_create(const char *name, const char *uuid, const char *text)
 {
 	struct volume *v;
 	unsigned int i;
@@ -1359,6 +1366,7 @@ volume_create(const char *name, const char *text)
 	if (!parse_table(text, &v->next))
 		return EINVAL;
 	snprintf(v->name, sizeof(v->name), "%s", name);
+	snprintf(v->uuid, sizeof(v->uuid), "%s", uuid);
 	v->used = v->has_next = true;
 	volume_resume(v);
 	return 0;
@@ -1405,6 +1413,27 @@ volume_remove(struct volume *v)
 	return 0;
 }
 
+/* The name as the driver tells it to who has asked this way. */
+static const char *
+answered_name(const struct volume *v, const char *asked)
+{
+
+	return asked[0] == '=' && WRONG("nameless") ? "" : v->name;
+}
+
+static int
+volume_rename(struct volume *v, const char *name)
+{
+
+	if (volume_find(name) != NULL)
+		return EEXIST;
+	snprintf(v->name, sizeof(v->name), "%s", name);
+	/* As in the driver, who waits is sent away. */
+	v->generation = ++volumes_made;
+	wake_all();
+	return 0;
+}
+
 static int
 command(int s, char *args, char *out, size_t size)
 {
@@ -1436,10 +1465,16 @@ command(int s, char *args, char *out, size_t size)
 		return disk_command(rest);
 	name = strsep(&rest, "\n");
 	if (strcmp(what, "create") == 0)
-		return volume_create(name, rest);
+	{
+		const char *uuid = strsep(&rest, "\n");
+
+		return volume_create(name, uuid, rest);
+	}
 	if ((v = volume_find(name)) == NULL ||
 	    (WRONG("no_answer") && v->suspended && strcmp(what, "status") == 0))
 		return ENXIO;
+	if (strcmp(what, "rename") == 0)
+		return volume_rename(v, strsep(&rest, "\n"));
 	if (strcmp(what, "load") == 0)
 		return volume_load(v, rest);
 	if (strcmp(what, "suspend") == 0)
@@ -1456,7 +1491,12 @@ command(int s, char *args, char *out, size_t size)
 		    (word_at = strstr(out, " block_on_error")) != NULL)
 			memmove(word_at, word_at + 15, strlen(word_at + 15) + 1);
 	}
-	else if (strcmp(what, "status") == 0) {
+	else if (strcmp(what, "name") == 0)
+		snprintf(out, size, "%s\n", answered_name(v, name));
+	else if (strcmp(what, "status") == 0 ||
+	    strcmp(what, "vstatus") == 0) {
+		if (what[0] == 'v')
+			snprintf(out, size, "Name: %s\n", answered_name(v, name));
 		for (i = 0; i < v->now.n; i++) {
 			len = strlen(out);
 			status_line(v, i, out + len, size - len);
@@ -1475,7 +1515,7 @@ command(int s, char *args, char *out, size_t size)
  * "name\nnumber\n": sleep until there is a later event.  With the lock held.
  */
 static int
-volume_wait(int s, char *args)
+volume_wait(int s, char *args, char *out, size_t size)
 {
 	const char *name = strsep(&args, "\n");
 	struct volume *v = volume_find(name);
@@ -1521,6 +1561,8 @@ volume_wait(int s, char *args)
 			}
 		}
 	}
+	if (error == 0 && out != NULL)
+		snprintf(out, size, "Name: %s\n", answered_name(v, name));
 	v->waiters--;
 	pthread_cond_broadcast(&change);
 	return error;
@@ -1552,9 +1594,12 @@ serve(void *arg)
 				exit(0);
 			}
 			pthread_mutex_lock(&lock);
-			if (strncmp((char *)data, "wait\n", 5) == 0) {
+			if (strncmp((char *)data, "wait\n", 5) == 0 ||
+			    strncmp((char *)data, "vwait\n", 6) == 0) {
 				*out = '\0';
-				a.error = volume_wait(s, (char *)data + 5);
+				a.error = volume_wait(s,
+				    strchr((char *)data, '\n') + 1,
+				    data[0] == 'v' ? out : NULL, sizeof(out));
 			} else
 				a.error = command(s, (char *)data, out,
 				    sizeof(out));
@@ -1629,6 +1674,36 @@ compose(int argc, char **argv, char *text, size_t size)
 	size_t len, n;
 	FILE *f;
 	int i;
+	const char *uuid = "", *verbose = "";
+	static char by_uuid[80];
+	char *words[8];
+	int j = 0;
+
+	for (i = 0; i < argc; i++)
+		if (strcmp(argv[i], "-v") == 0)
+			verbose = "v";
+		else if (strcmp(argv[i], "-u") == 0 && i + 1 < argc)
+			uuid = argv[++i];
+		else if (j < 7)
+			words[j++] = argv[i];
+		else
+			break;
+	/* "=uuid" stands where the name would. */
+	if (*uuid != '\0' && strcmp(what, "create") != 0 && j < 7) {
+		snprintf(by_uuid, sizeof(by_uuid), "=%s", uuid);
+		if (strcmp(what, "wait") == 0) {
+			words[3] = words[2];
+			words[2] = by_uuid;
+			j++;
+		} else
+			words[j++] = by_uuid;
+	}
+	/* What follows sees the command without these options. */
+	if (strcmp(what, "disk") != 0) {
+		argc = j;
+		argv = words;
+		name = argv[argc - 1];
+	}
 
 	if (strcmp(what, "disk") == 0) {
 		len = (size_t)snprintf(text, size, "disk\n");
@@ -1642,16 +1717,28 @@ compose(int argc, char **argv, char *text, size_t size)
 	if (strcmp(what, "wait") == 0) {
 		if (argc != 4)
 			errx(1, "%s needs a name and a number", what);
+		return (size_t)snprintf(text, size, "%s%s\n%s\n%s\n", verbose,
+		    what,
+		    argv[2], argv[3]);
+	}
+	if (strcmp(what, "rename") == 0) {
+		if (argc != 4)
+			errx(1, "%s needs two names", what);
 		return (size_t)snprintf(text, size, "%s\n%s\n%s\n", what,
 		    argv[2], argv[3]);
 	}
+	if (strcmp(what, "info") == 0 && strcmp(argv[argc - 2], "name") == 0)
+		what = "name";
 	if (strcmp(what, "info") == 0 && strcmp(argv[argc - 2], "events") == 0)
 		what = "events";
 	if (strcmp(what, "create") != 0 && strcmp(what, "load") != 0)
-		return (size_t)snprintf(text, size, "%s\n%s\n", what, name);
+		return (size_t)snprintf(text, size, "%s%s\n%s\n",
+		    strcmp(what, "status") == 0 ? verbose : "", what, name);
 	if (argc != 4 || (f = fopen(argv[3], "r")) == NULL)
 		errx(1, "%s needs a name and a file", what);
 	len = (size_t)snprintf(text, size, "%s\n%s\n", what, argv[2]);
+	if (strcmp(what, "create") == 0)
+		len += (size_t)snprintf(text + len, size - len, "%s\n", uuid);
 	while ((n = fread(text + len, 1, size - len, f)) > 0)
 		len += n;
 	fclose(f);

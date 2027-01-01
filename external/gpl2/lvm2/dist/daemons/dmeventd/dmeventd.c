@@ -96,7 +96,8 @@ static pthread_mutex_t _global_mutex;
 #define DM_THREAD_SHUTDOWN 1
 #define DM_THREAD_DONE     2
 
-#define THREAD_STACK_SIZE (300*1024)
+/* An lvm command that repairs a mirror runs on this stack; 258 KB measured. */
+#define THREAD_STACK_SIZE (1024*1024)
 
 #define DEBUGLOG(fmt, args...) _debuglog(fmt, ## args)
 
@@ -436,7 +437,7 @@ static int _fill_device_data(struct thread_status *ts)
 	if (!ts->device.name)
 		goto fail;
 
-	if (!dm_task_get_info(dmt, &dmi))
+	if (!dm_task_get_info(dmt, &dmi) || !dmi.exists)
 		goto fail;
 
 	ts->device.major = dmi.major;
@@ -620,8 +621,19 @@ static int _event_wait(struct thread_status *thread, struct dm_task **task)
 		thread->current_events |= DM_EVENT_DEVICE_ERROR;
 		ret = DM_WAIT_INTR;
 
-		if ((ret = dm_task_get_info(dmt, &info)))
-			thread->event_nr = info.event_nr;
+		if ((ret = dm_task_get_info(dmt, &info))) {
+			/*
+			 * NetBSD does not fail for a volume that is gone, it
+			 * says that it does not exist.  Waiting again would
+			 * return at once, for ever.
+			 */
+			if (!info.exists) {
+				syslog(LOG_ERR, "%s disappeared, detaching",
+				       thread->device.name);
+				ret = DM_WAIT_FATAL;
+			} else
+				thread->event_nr = info.event_nr;
+		}
 	} else if (thread->events & DM_EVENT_TIMEOUT && errno == EINTR) {
 		thread->current_events |= DM_EVENT_TIMEOUT;
 		ret = DM_WAIT_INTR;
@@ -714,6 +726,7 @@ static void _monitor_unregister(void *arg)
 static struct dm_task *_get_device_status(struct thread_status *ts)
 {
 	struct dm_task *dmt = dm_task_create(DM_DEVICE_STATUS);
+	struct dm_info info;
 
 	if (!dmt)
 		return NULL;
@@ -721,6 +734,12 @@ static struct dm_task *_get_device_status(struct thread_status *ts)
 	dm_task_set_uuid(dmt, ts->device.uuid);
 
 	if (!dm_task_run(dmt)) {
+		dm_task_destroy(dmt);
+		return NULL;
+	}
+
+	/* As in _event_wait(): the next wait will say that it is gone. */
+	if (!dm_task_get_info(dmt, &info) || !info.exists) {
 		dm_task_destroy(dmt);
 		return NULL;
 	}
@@ -1371,7 +1390,8 @@ static int _handle_request(struct dm_event_daemon_message *msg,
 		{ DM_EVENT_CMD_ACTIVE, _active},
 	}, *req;
 
-	for (req = requests; req < requests + sizeof(requests); req++)
+	for (req = requests; req < requests + sizeof(requests) / sizeof(*requests);
+	     req++)
 		if (req->cmd == msg->cmd)
 			return req->f(message_data);
 
@@ -1679,7 +1699,8 @@ int main(int argc, char *argv[])
 	//struct sys_log logdata = {DAEMON_NAME, LOG_DAEMON};
 
 	opterr = 0;
-	optind = 0;
+	/* With 0 BSD getopt looks at the program name, and sees no option. */
+	optind = 1;
 
 	while ((opt = getopt(argc, argv, "?hVd")) != EOF) {
 		switch (opt) {
@@ -1702,11 +1723,15 @@ int main(int argc, char *argv[])
 	if (!_debug)
 		_daemonize();
 
-	openlog("dmeventd", LOG_PID, LOG_DAEMON);
+	openlog("dmeventd", LOG_PID | (_debug ? LOG_PERROR : 0), LOG_DAEMON);
 
 	_lock_pidfile();		/* exits if failure */
 
-	/* Set the rest of the signals to cause '_exit_now' to be set */
+	/*
+	 * Set the rest of the signals to cause '_exit_now' to be set, and SIGTERM
+	 * once more, as _daemonize() has not run with -d.
+	 */
+	signal(SIGTERM, &_exit_handler);
 	signal(SIGINT, &_exit_handler);
 	signal(SIGHUP, &_exit_handler);
 	signal(SIGQUIT, &_exit_handler);
@@ -1728,15 +1753,19 @@ int main(int argc, char *argv[])
 	pthread_mutex_init(&_global_mutex, NULL);
 
 #ifdef MCL_CURRENT
-	if (mlockall(MCL_CURRENT | MCL_FUTURE) == -1)
+	if (mlockall(MCL_CURRENT | MCL_FUTURE) == -1) {
+		syslog(LOG_ERR, "mlockall failed: %s", strerror(errno));
 		exit(EXIT_FAILURE);
+	}
 #endif
 
 	if ((ret = _open_fifos(&fifos)))
 		exit(EXIT_FIFO_FAILURE);
 
 	/* Signal parent, letting them know we are ready to go. */
-	kill(getppid(), SIGTERM);
+	/* With -d the parent is who has started us, not our own. */
+	if (!_debug)
+		kill(getppid(), SIGTERM);
 	syslog(LOG_NOTICE, "dmeventd ready for processing.");
 
 	while (!_exit_now) {

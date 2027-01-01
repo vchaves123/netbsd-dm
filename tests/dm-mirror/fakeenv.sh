@@ -102,7 +102,7 @@ vol()
 
 	shift
 	table "$@"
-	dm create "$name" "$C/table"
+	dm create "$name" ${UUID:+-u "$UUID"} "$C/table"
 }
 
 vol_gone()

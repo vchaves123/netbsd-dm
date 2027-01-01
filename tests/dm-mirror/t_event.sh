@@ -283,5 +283,69 @@ case_copy_stops()
 	disks_gone
 }
 
+# Who knows a volume by its uuid only, as dmeventd does, learns its name from
+# the answer.  The volume is linear at first, so that there is an event to come:
+# the end of the copy, once it is a mirror.
+
+# asked <name>: what "info" and "status" call the volume.  (ok, twice)
+asked()
+{
+	is "name that info gives" \
+	    "$(dm_out info -c --noheadings -o name -u "$UUID" | tr -d ' ')" "$1"
+	is "name that status gives" \
+	    "$(dm_out status -v -u "$UUID" | awk '$1 == "Name:" { print $2 }')" "$1"
+}
+
+# woken_by_uuid <name>: wait until the first copy is there, and look at what
+# the answer calls the volume.  (ok, twice)
+woken_by_uuid()
+{
+	local n
+
+	n=$(dm_out info -c --noheadings -o events -u "$UUID" | tr -d ' ')
+	start w -t 120 -o '.*' $DM wait -v -u "$UUID" "$n"
+	asleep w
+	switch "$1" "$(mirror $N $LOG $REGION $A $B)"
+	wait_for 20 "w to be woken" over w
+	finish w
+	is "name that wait gives" \
+	    "$(awk '/Name:/ { sub(/.*Name: */, ""); print }' "$C/out")" "$1"
+}
+
+case_name_by_uuid()
+{
+	plan 4
+	disks 3 40
+	UUID=dmtest-event
+	vol v "$(linear $N $A)"
+	asked v
+	woken_by_uuid v
+	all_gone
+}
+
+# renamed <from> <to>: in the rump server the node cannot be renamed along.
+renamed()
+{
+	cmd -x "$NOISE" -o "Unable to rename device node from .*" $DM rename "$1" "$2"
+}
+
+# The name is the one of now, not the one it was made with.
+case_new_name_by_uuid()
+{
+	plan 6
+	disks 3 40
+	UUID=dmtest-event
+	vol v "$(linear $N $A)"
+	# So that a case which fails takes this one away as well.
+	echo w >>"$C/volumes"
+	renamed v w
+	asked w
+	woken_by_uuid w
+	renamed w v
+	asked v
+	all_gone
+}
+
 cases waits second_copy_dies log_dies copy_finished was_earlier two_waiters \
-    two_events removed interrupted new_table copy_stops
+    two_events removed interrupted new_table copy_stops name_by_uuid \
+    new_name_by_uuid

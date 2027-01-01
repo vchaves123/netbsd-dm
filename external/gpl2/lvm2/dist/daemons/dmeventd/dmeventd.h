@@ -21,8 +21,12 @@
 
 #define	DM_EVENT_DAEMON		"/sbin/dmeventd"
 #define DM_EVENT_LOCKFILE	"/var/lock/dmeventd"
+#ifndef DM_EVENT_FIFO_CLIENT
 #define	DM_EVENT_FIFO_CLIENT	"/var/run/dmeventd-client"
+#endif
+#ifndef DM_EVENT_FIFO_SERVER
 #define	DM_EVENT_FIFO_SERVER	"/var/run/dmeventd-server"
+#endif
 #define DM_EVENT_PIDFILE	"/var/run/dmeventd.pid"
 
 #define DM_EVENT_DEFAULT_TIMEOUT 10
@@ -51,6 +55,7 @@ struct dm_event_daemon_message {
 /* Fifos for client/daemon communication. */
 struct dm_event_fifos {
 	int client;
+	int lock;
 	int server;
 	const char *client_path;
 	const char *server_path;

@@ -104,6 +104,8 @@ removal_hangs		t_event removed		waited in vain for the volume to be removed
 removal_hangs		t_event interrupted	waited in vain for the volume to be removed
 no_wakeup		t_event new_table	waited in vain for w to be woken
 silent_stop		t_event copy_stops	waited in vain for w to be woken
+nameless		t_event name_by_uuid	name that info gives: .., not .v.
+nameless		t_event new_name_by_uuid	name that info gives: .., not .w.
 holds_reads		t_hold log_dies		hangs
 held_blocks_suspend	t_hold another_log	suspend v' hangs
 fails_held		t_hold another_log	write error

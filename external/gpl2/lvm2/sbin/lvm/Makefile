@@ -12,16 +12,7 @@ PROG=		lvm
 
 BINDIR=		/sbin
 
-SRCS=		dumpconfig.c formats.c lvchange.c lvconvert.c lvcreate.c \
-		lvdisplay.c lvextend.c lvmchange.c lvmcmdline.c \
-		lvmdiskscan.c lvreduce.c lvremove.c lvrename.c lvresize.c \
-		lvscan.c polldaemon.c pvchange.c pvck.c pvcreate.c \
-		pvdisplay.c pvmove.c pvremove.c pvresize.c pvscan.c \
-		reporter.c segtypes.c toollib.c vgcfgbackup.c \
-		vgcfgrestore.c vgchange.c vgck.c vgconvert.c vgcreate.c \
-		vgdisplay.c vgexport.c vgextend.c vgimport.c vgmerge.c \
-		vgmknodes.c vgreduce.c vgremove.c vgrename.c vgscan.c \
-		vgsplit.c lvm.c
+SRCS=		${LVM2_TOOL_SRCS} lvm.c
 
 
 CPPFLAGS+=	-I${LVM2_DISTDIR}/lib -I${LVM2_DISTDIR}/include \
@@ -97,6 +88,13 @@ MKLINKS+=	lvchange.8 lvchange.1 \
 LIBLVM_OBJDIR!= cd ${LVM2_SRCDIR}/lib/liblvm && ${PRINTOBJDIR}
 LDADD+=         -L${LIBLVM_OBJDIR} -llvm
 DPADD+=         ${LIBLVM_OBJDIR}/liblvm.a
+
+.if ${LVM2_DMEVENTD} == "yes"
+# After liblvm, which calls it.
+LIBDMEVENT_OBJDIR!=	cd ${LIBDMEVENT_SRCDIR} && ${PRINTOBJDIR}
+LDADD+=		-L${LIBDMEVENT_OBJDIR} -ldevmapper-event
+DPADD+=		${LIBDMEVENT_OBJDIR}/libdevmapper-event.so
+.endif
 
 LIBDEVMAPPER_OBJDIR!=  cd ${LIBDEVMAPPER_SRCDIR} && ${PRINTOBJDIR}
 LDADD+=         -L${LIBDEVMAPPER_OBJDIR} -ldevmapper

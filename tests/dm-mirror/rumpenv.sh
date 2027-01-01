@@ -167,7 +167,7 @@ vol()
 
 	shift
 	table "$@"
-	dm create "$name" --notable
+	dm create "$name" ${UUID:+-u "$UUID"} --notable
 	major=$(out $HIJACK ls -l /dev/mapper/control |
 	    awk '{ sub(",", "", $5); print $5 }')
 	minor=$(dm_out info -c --noheadings -o minor "$name" | tr -d ' ')
