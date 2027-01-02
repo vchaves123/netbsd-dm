@@ -11,10 +11,11 @@ OBJ=${MAKEOBJDIRPREFIX:-/usr/obj}$SRC
 KMOD=$OBJ/sys/modules/dm/dm.kmod
 RUMPLIB=$OBJ/sys/rump/dev/lib/libdm/librumpdev_dm.so
 LIBDM=$OBJ/external/gpl2/lvm2/lib/libdevmapper
+LIBDMEVENT=$OBJ/external/gpl2/lvm2/lib/libdevmapper-event
 TOOLS=$OBJ/external/gpl2/lvm2/sbin
 DMLIB=$OBJ/lib/libdm
 
-export LD_LIBRARY_PATH="$LIBDM:$DMLIB"
+export LD_LIBRARY_PATH="$LIBDM:$LIBDMEVENT:$DMLIB"
 
 # up_to_date <product> <source>...: it exists, and nobody changed the sources
 # after it was built, or put other ones there, however old these are.

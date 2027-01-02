@@ -56,6 +56,7 @@ t_replace		60
 t_boot			60
 t_lvm_crash		120
 t_daemon		30
+t_repair		60
 "
 BY_HAND=t_power
 

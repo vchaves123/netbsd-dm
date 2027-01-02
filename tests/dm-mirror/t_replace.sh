@@ -19,8 +19,7 @@ dies()
 	in_sync "$LV0"
 	io_start lv0
 	pull "$1"
-	io_goes_on lv0
-	pause 2
+	held lv0
 	lvm_ok vgreduce --removemissing --force $VG
 	forget_lost_disks
 	io_goes_on lv0
@@ -38,12 +37,11 @@ rebuilt()
 	copies_right lv0 2
 	io_start lv0
 	pull "$2"
-	io_goes_on lv0
-	pause 2
-	io_stop lv0
-	io_right lv0
+	held lv0
 	lvm_ok vgreduce --removemissing --force $VG
 	forget_lost_disks
+	io_goes_on lv0
+	io_stop lv0
 	vg_is "$3"
 	io_right lv0
 	copies_right lv0 1
@@ -123,8 +121,7 @@ case_three_copies()
 	in_sync "$LV0"
 	io_start lv0
 	pull 0
-	io_goes_on lv0
-	pause 2
+	held lv0
 	lvm_ok vgreduce --removemissing --force $VG
 	forget_lost_disks
 	io_goes_on lv0
@@ -134,8 +131,7 @@ case_three_copies()
 	copies_right lv0 2
 	io_start lv0
 	pull 1
-	io_goes_on lv0
-	pause 2
+	held lv0
 	lvm_ok vgreduce --removemissing --force $VG
 	forget_lost_disks
 	io_stop lv0

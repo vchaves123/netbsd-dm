@@ -577,7 +577,8 @@ static int lvchange_single(struct cmd_context *cmd, struct logical_volume *lv,
 
 	init_dmeventd_monitor(arg_int_value(cmd, monitor_ARG,
 					    (is_static() || arg_count(cmd, ignoremonitoring_ARG)) ?
-					    DMEVENTD_MONITOR_IGNORE : DEFAULT_DMEVENTD_MONITOR));
+					    DMEVENTD_MONITOR_IGNORE : find_config_tree_bool(cmd,
+					    "activation/monitoring", DEFAULT_DMEVENTD_MONITOR)));
 
 	/* access permission change */
 	if (arg_count(cmd, permission_ARG)) {

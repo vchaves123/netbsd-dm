@@ -4,7 +4,7 @@ SUBDIR= dmsetup	lvm
 
 .include <bsd.own.mk>
 
-.if ${LVM2_DMEVENTD:Uno} == "yes"
+.if ${LVM2_DMEVENTD:Uyes} == "yes"
 SUBDIR+=	dmeventd
 .endif
 

@@ -2,60 +2,25 @@
 # dmeventd waits for the events of the volumes that lvm hands over to it, and
 # gives them to a plugin.  Most cases use the plugin h_events.c, which only
 # writes down what it is told, so the daemon is looked at apart from lvm.  One
-# loads the mirror plugin of lvm; no disk is pulled with that one, as what it
-# does then is not looked at yet.
+# loads the mirror plugin of lvm; what that does when a disk is pulled is looked
+# at by t_repair.sh.
 #
-# It needs a build with LVM2_DMEVENTD=yes, and with LVM2_DMEVENTD_PATH set to
-# the daemon in the object directory, as nothing is installed.  Give the pid
-# file and the two fifos places of their own as well; if they are in /var/run,
-# no other daemon may be there.
+# What it needs of the build, and what it may be given, is said in daemon.sh.
 #
 # H_CFLAGS are added when the plugin is built, and DAEMON_LVM is used instead of
 # the lvm in the object directory.  Both are for showing that the test can fail.
 
 . "$(dirname "$0")/lvmenv.sh"
+. "$LIB/daemon.sh"
 
-LVM2OBJ=$OBJ/external/gpl2/lvm2
-LIBDMEVENT=$LVM2OBJ/lib/libdevmapper-event
-MIRRORLIB=$LVM2OBJ/lib/dmeventd-mirror/libdevmapper-event-lvm2mirror.so
-DAEMON=$LVM2OBJ/sbin/dmeventd/dmeventd
-export LD_LIBRARY_PATH="$LIBDM:$LIBDMEVENT:$DMLIB"
-
-AFTER_CHECK=daemon_env_check
-AFTER_LVM=daemon_ends
-BEFORE_END=daemon_killed
-
-# built_with <file> <expression>: the only path in it that matches.
-built_with()
-{
-	strings -a "$1" | grep -Ex -e "$2" | head -1
-}
+AFTER_CHECK=events_env_check
 
 # Called once, before the first case.
-daemon_env_check()
+events_env_check()
 {
-	local inc="$SRC/external/gpl2/lvm2/dist" why path
+	local inc="$SRC/external/gpl2/lvm2/dist"
 
-	why=$(up_to_date "$DAEMON" "$inc/daemons/dmeventd" &&
-	    up_to_date "$MIRRORLIB" "$inc/daemons/dmeventd" "$inc/tools" \
-	    "$inc/lib") || die "$why"
-	path=$(built_with "$LIBDMEVENT/libdevmapper-event.so" '/.*/dmeventd')
-	[ "$path" = "$DAEMON" ] ||
-	    die "lvm would start '$path' and not $DAEMON"
-	PIDFILE=$(built_with "$DAEMON" '/.*\.pid')
-	FIFO_CLIENT=$(built_with "$DAEMON" '/.*dmeventd-client')
-	FIFO_SERVER=$(built_with "$DAEMON" '/.*dmeventd-server')
-	[ -n "$PIDFILE" ] && [ -n "$FIFO_CLIENT" ] && [ -n "$FIFO_SERVER" ] ||
-	    die "cannot tell where the daemon has its files"
-	case $PIDFILE:$FIFO_CLIENT:$FIFO_SERVER in
-	*/var/run/*)
-		! pgrep -x dmeventd >/dev/null ||
-		    die "another daemon is running" ;;
-	esac
-	! daemon_running || die "a daemon of this test is still running"
-	rm -f "$PIDFILE" "$FIFO_CLIENT" "$FIFO_SERVER" "$FIFO_SERVER.lock"
-	mkdir -p "$(dirname "$PIDFILE")" "$(dirname "$FIFO_CLIENT")" ||
-	    die "cannot make the directories for the daemon"
+	daemon_env_check
 
 	# shellcheck disable=SC2086
 	cc -shared -fPIC -Wall -Wextra -Werror ${H_CFLAGS:-} \
@@ -65,76 +30,6 @@ daemon_env_check()
 	if [ -n "${DAEMON_LVM:-}" ]; then
 		ln -sf "$DAEMON_LVM" "$T/bin/lvm"
 	fi
-}
-
-#
-# The daemon.
-#
-
-# Its pid, if it is there.
-daemon_pid()
-{
-	local pid
-
-	[ -s "$PIDFILE" ] && pid=$(cat "$PIDFILE") &&
-	    [ "$(ps -o ucomm= -p "$pid" 2>/dev/null)" = dmeventd ] &&
-	    echo "$pid"
-}
-
-daemon_running()
-{
-	daemon_pid >/dev/null
-}
-
-no_daemon()
-{
-	! daemon_running
-}
-
-# It refuses SIGTERM while it watches something, so ask again and again.
-daemon_told_to_go()
-{
-	local pid
-
-	pid=$(daemon_pid) || return 0
-	kill -TERM "$pid" 2>/dev/null
-	sleep 0.5
-	no_daemon
-}
-
-daemon_ends()
-{
-	wait_for 30 "the daemon to end" daemon_told_to_go
-	rm -f "$PIDFILE" "$FIFO_CLIENT" "$FIFO_SERVER" "$FIFO_SERVER.lock"
-}
-
-daemon_killed()
-{
-	local pid
-
-	pid=$(daemon_pid) && kill -9 "$pid"
-	rm -f "$PIDFILE" "$FIFO_CLIENT" "$FIFO_SERVER" "$FIFO_SERVER.lock"
-}
-
-env_left()
-{
-	machine_state >"$C/state" 2>&1
-	diff "$T/state" "$C/state"
-	! daemon_running || echo "the daemon is still running"
-}
-
-# The threads of the daemon: one for each volume that it watches, and its own.
-threads()
-{
-	local pid
-
-	pid=$(daemon_pid) || { echo 0; return; }
-	echo $(($(ps -o nlwp= -p "$pid")))
-}
-
-has_threads()
-{
-	[ "$(threads)" = "$1" ]
 }
 
 # The processor time that it has used, in hundredths of a second.
@@ -169,10 +64,9 @@ event_of()
 	    "( *[0-9]+:[0-9]+)+ [0-9]+/[0-9]+ 1 $2 3 disk [0-9]+:[0-9]+ $3\$"
 }
 
-use_plugin()
+use_events()
 {
-	printf 'dmeventd {\n\tmirror_library = "%s"\n}\n' "$1" \
-	    >>"$C/etc/lvm.conf"
+	use_plugin "$1"
 	export H_EVENTS="$C/events"
 }
 
@@ -180,7 +74,7 @@ use_plugin()
 watched_disks()
 {
 	disks "$1" 200
-	use_plugin "$T/bin/h_events.so"
+	use_events "$T/bin/h_events.so"
 }
 
 # watched <name> <log disk> <disk>...: a mirror that the daemon watches, with its
@@ -248,19 +142,30 @@ case_hears_a_dead_leg()
 # again (two passes of 5 s), or nothing finds the disk of the log dead.  lvm
 # does not ask for block_on_error while the target has version 1.0.0, so the
 # write that cannot be marked fails.
+# The log dies, and the driver holds the writes, as lvm asks it to.  The plugin
+# of the test repairs nothing, so they wait until the table changes.
 case_hears_a_dead_log()
 {
-	plan 4
+	plan 7
 	complaints_allowed
 	watched_disks 3
 	watched lv0 2 0 1
 	lv_io lv0 64
+	io_start lv0 -w 600
+	interrupt io_lv0 STOP
+	# The log is written when a region gets dirty.
 	pause 12
 	pull 2
-	refused -t 60 -w 'iocheck: write error at sector 0: Input/output error' iocheck \
-	    fill -n 8 -o 0 "$(raw lv0)" "$C/write.model"
+	interrupt io_lv0 CONT
+	held lv0
 	wait_for 30 "the event" told "$(event_of lv0 AA D)"
 	ok "an event with AA D"
+	# By hand: the log goes to memory, as there is no other disk.
+	ALSO="$ALSO|  Mirror status: .*"
+	ALSO="$ALSO|  Logical volume lv0 is already not mirrored\."
+	lvm_ok lvconvert --repair --use-policies $VG/lv0
+	io_goes_on lv0
+	io_stop lv0
 	io_right lv0
 }
 
@@ -412,29 +317,14 @@ case_by_hand()
 	is "daemons after" "$(threads)" 0
 }
 
-# The real one.  lvm opens the log again under its own name when it starts, so
-# what the plugin says goes there and not to the terminal.  (The log is only
-# read; /etc/syslog.conf already keeps these lines.)
-SYSLOG=/var/log/messages
-
-# plugin_said: its lines of this daemon, since $LOGGED.
-plugin_said()
-{
-	tail -n +$((LOGGED + 1)) $SYSLOG | grep -a " lvm\\[$(daemon_pid)\\]: "
-}
-
-says()
-{
-	plugin_said | grep -q -e "$1"
-}
-
-# no disk is pulled here.
+# The real one.
+# No disk is pulled here; t_repair.sh does that.
 case_mirror_plugin_loads()
 {
 	plan 5
-	LOGGED=$(($(wc -l <$SYSLOG)))
+	log_from_here
 	disks 3 200
-	use_plugin "$MIRRORLIB"
+	use_events "$MIRRORLIB"
 	start daemon -t 600 -o '.*' "$DAEMON" -d
 	wait_for 10 "the daemon" daemon_running
 	mirrored_lv lv0 64 2 0 1

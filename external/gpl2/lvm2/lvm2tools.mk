@@ -26,8 +26,10 @@ CPPFLAGS+=-DDM_DEVICE_UID=0 -DDM_DEVICE_GID=5 -DDM_DEVICE_MODE=0640 \
 #LVM2.liblvm=	${LVM2OBJDIR.liblvm}/liblvm.a
 
 # dmeventd, its client library and mirror plugin, and an lvm that hands volumes
-# over to it.  Nothing of it is built unless this is "yes".
-LVM2_DMEVENTD?=		no
+# over to it.  With it "no" none of that is built.  The default is "yes", as
+# lvm asks the driver to hold the writes of a mirror with a dead disk, and the
+# daemon is what lets them go.
+LVM2_DMEVENTD?=		yes
 
 # The sources of the lvm commands but for lvm.c, which has main().
 LVM2_TOOL_SRCS=	dumpconfig.c formats.c lvchange.c lvconvert.c lvcreate.c \

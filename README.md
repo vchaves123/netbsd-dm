@@ -10,14 +10,18 @@ The first commit of each imported file is the unmodified original.
 - `lvconvert -m1` / `-m2` on a volume in use, and dropping a chosen copy with
   `lvconvert -m0 VG/LV /dev/rvndX` (the named device is the one removed).
 - `lvcreate -m1` with the default disk log.
-- A mirror keeps working when a disk dies; after
-  `vgreduce --removemissing --force` it can be mirrored again elsewhere.
+- A disk of a mirror in use dies: writes wait, `dmeventd` takes the copy, or the
+  log, out of that one volume, and they go on without an error.  Nobody has to
+  type a command.
 
 ## Limitations
 
-- `dmeventd` can be built (see below), but nothing is done yet about a failed
-  disk: it is shown by `dmsetup status` and on the console, and replacing it is
-  manual.
+- A disk that still answers but has a bad sector or turned read-only, two disks
+  that fail and come back, a daemon that is not there when the disk fails, and a
+  mirror while a leg is being added have not been looked at.
+- The daemon never takes out the only complete copy; writes then wait.  By hand,
+  `lvconvert --repair` has no such check: do not run it when the first disk dies
+  during the first copy.
 - Tested on one amd64 virtual machine, mostly on file-backed `vnd` disks; one
   migration under load ran on its two SCSI disks.
 - After an unclean shutdown only the regions marked in the log are copied.
@@ -27,10 +31,8 @@ The first commit of each imported file is the unmodified original.
   `--mirrorlog core`: that disk is the source of the next copy.  So a core log
   mirror does not take writes once its first disk is dead; use the disk log.
 - The bitmap on the disk has the format of LVM2 on Linux.  It does not say which
-  disk has failed, so after a restart, or when a table is loaded again, a disk
-  that failed and came back is taken for good, and its old data can replace what
-  was written meanwhile.  Until the failed disk is taken out automatically, do
-  not use this version for data that matters.
+  disk has failed.  A disk that failed and comes back before it was taken out
+  is taken for good.
 - Mirrors made with the older format are copied again in full, from their first
   disk.  Undo them, and let every `pvmove` end, before changing the driver.
 
@@ -40,7 +42,7 @@ The first commit of each imported file is the unmodified original.
 | --- | --- |
 | `sys/dev/dm` | suspend/resume, stacked devices, mirror target, events, names in answers by uuid |
 | `sys/modules/dm`, `sys/rump/dev/lib/libdm` | build the mirror target |
-| `external/gpl2/lvm2` | dependency numbers, mirror log header, build of `dmeventd` |
+| `external/gpl2/lvm2` | dependency numbers, mirror log header, `dmeventd` and its mirror plugin, `activation/monitoring` |
 | `tests/dm-mirror` | tests, and tests of the tests |
 
 ## Build
@@ -59,21 +61,23 @@ with `modload` and run the new `lvm` from the object directory.
 
 ### dmeventd
 
-The daemon, its client library, the mirror plugin and an `lvm` that hands volumes
-over to the daemon are built only on request.  Without it the build is the same
-as before:
+`lvm` asks the driver (version 1.1 of the mirror target) to hold the writes of a
+mirror with a dead disk, and `dmeventd` is what lets them go.  The daemon, its
+client library, the mirror plugin and an `lvm` that hands volumes over to it are
+built by default; `make LVM2_DMEVENTD=no` builds none of it.
 
-```sh
-cd /usr/src/external/gpl2/lvm2 && make LVM2_DMEVENTD=yes obj dependall
-```
+`activation/monitoring` in `lvm.conf` (1 by default) is the default of
+`--monitor`.  Without the daemon, writes to a mirror with a dead disk wait until
+somebody runs `lvconvert --repair vg/lv`.  What the daemon did is in the system
+log, with the volume, the part that failed and what is left.
 
 An `lvm` built this way starts `/sbin/dmeventd` when it needs it.  The places
 of the daemon and of its files can be set with `LVM2_DMEVENTD_PATH`,
 `LVM2_DMEVENTD_PIDFILE`, `LVM2_DMEVENTD_FIFO_CLIENT` and
-`LVM2_DMEVENTD_FIFO_SERVER`.  `tests/dm-mirror/t_daemon.sh` needs such a build
-with `LVM2_DMEVENTD_PATH` set to the daemon in the object directory; `run.sh`
-fails it with a build without.  The new files are not in the sets of the
-distribution, and installing them has not been tested.
+`LVM2_DMEVENTD_FIFO_SERVER`.  `tests/dm-mirror/t_daemon.sh` and `t_repair.sh`
+need a build with `LVM2_DMEVENTD_PATH` set to the daemon in the object
+directory; `run.sh` fails them with another build.  The new files are not in
+the sets of the distribution, and installing them has not been tested.
 
 ## Tests
 

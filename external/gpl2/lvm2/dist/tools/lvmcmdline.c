@@ -897,6 +897,9 @@ static void _apply_settings(struct cmd_context *cmd)
 	init_test(cmd->current_settings.test);
 	init_full_scan_done(0);
 	init_mirror_in_sync(0);
+	/* What lvchange and vgchange have without --monitor, and all others. */
+	init_dmeventd_monitor(find_config_tree_bool(cmd,
+	    "activation/monitoring", DEFAULT_DMEVENTD_MONITOR));
 
 	init_msg_prefix(cmd->default_settings.msg_prefix);
 	init_cmd_name(cmd->default_settings.cmd_name);

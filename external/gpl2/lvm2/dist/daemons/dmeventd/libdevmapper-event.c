@@ -395,7 +395,7 @@ static int _daemon_talk(struct dm_event_fifos *fifos,
  *
  * Returns: 1 on success, 0 otherwise
  */
-static int _start_daemon(struct dm_event_fifos *fifos)
+static int _start_daemon(struct dm_event_fifos *fifos, int start)
 {
 	int pid, ret = 0;
 	int status;
@@ -426,6 +426,13 @@ static int _start_daemon(struct dm_event_fifos *fifos)
 	}
 
       start_server:
+	/*
+	 * Only a registration needs a new one: one that is not there watches
+	 * nothing, so there is nothing to ask it or to take away.
+	 */
+	if (!start)
+		return 0;
+
 	/* server is not running */
 
 	if (!strncmp(DMEVENTD_PATH, "/", 1) && stat(DMEVENTD_PATH, &statbuf)) {
@@ -456,7 +463,7 @@ static int _start_daemon(struct dm_event_fifos *fifos)
 }
 
 /* Initialize client. */
-static int _init_client(struct dm_event_fifos *fifos)
+static int _init_client(struct dm_event_fifos *fifos, int start)
 {
 	/* FIXME? Is fifo the most suitable method? Why not share
 	   comms/daemon code with something else e.g. multipath? */
@@ -466,7 +473,7 @@ static int _init_client(struct dm_event_fifos *fifos)
 	fifos->client_path = DM_EVENT_FIFO_CLIENT;
 	fifos->server_path = DM_EVENT_FIFO_SERVER;
 
-	if (!_start_daemon(fifos)) {
+	if (!_start_daemon(fifos, start)) {
 		stack;
 		return 0;
 	}
@@ -567,7 +574,7 @@ static int _do_event(int cmd, struct dm_event_daemon_message *msg,
 	int ret;
 	struct dm_event_fifos fifos;
 
-	if (!_init_client(&fifos)) {
+	if (!_init_client(&fifos, cmd == DM_EVENT_CMD_REGISTER_FOR_EVENT)) {
 		stack;
 		return -ESRCH;
 	}

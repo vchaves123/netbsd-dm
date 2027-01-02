@@ -79,6 +79,7 @@ the log of each round stays in `run`, and the files of those that failed are in
 | G17 | The bitmap on the disk is the one of LVM2 on Linux. | `t_bitmap` |
 | G18 | Who waits for an event of a volume, such as a disk that fails or a copy that stops, is woken, and then sees it. | `t_event` |
 | G19 | What a target holds back is done again on the table that is used next: a suspend does not wait for it, and it is neither lost nor failed. | `t_hold` |
+| G20 | A dead disk of a mirror in use is taken out of each volume without a command; the only complete copy is not taken out, and the log of the system says what was done. | `t_repair` |
 
 Some of this is a decision, and others are possible:
 
@@ -130,8 +131,10 @@ after a crash.  A test that comes too late for that has seen nothing, so it has 
 prove that it was there in time, or it fails.  `t_crash` goes on for some more
 rounds until it has seen enough, but not for ever.
 
-`t_daemon` runs `dmeventd`, which only a build with `LVM2_DMEVENTD=yes` has (see
-the main README); with a build without, it fails.
+`t_daemon` and `t_repair` run `dmeventd`, which a build with `LVM2_DMEVENTD=no`
+does not have; with such a build they fail.  `t_repair` runs the mirror plugin of
+`lvm`.  The other tests with `lvm` set `activation/monitoring` to 0, so that no
+daemon changes what they look at.
 
 The tests with `lvm` have no such counterpart: only their parts are tested, and
 their plans.
@@ -156,6 +159,7 @@ their plans.
 | `dm.sh` | volumes made with `dmsetup` |
 | `repair.sh` | takes the place of the daemon in `t_fail` |
 | `h_events.c` | plugin of `dmeventd` that writes down what it is told, for `t_daemon` |
+| `daemon.sh` | what `t_daemon` and `t_repair` share |
 | `under.sh` | disks in a rump server that can fail and stall |
 | `driver.sh` | finds, checks and loads what is tested |
 | `rumpenv.sh` | the driver in a rump kernel, disks are files |

@@ -343,8 +343,9 @@ dm_target_init(void)
 		printf("Failed to insert striped\n");
 
 	dmt = dm_target_alloc("mirror");
+	/* 1.1 is what tells lvm that "block_on_error" is known. */
 	dmt->version[0] = 1;
-	dmt->version[1] = 0;
+	dmt->version[1] = 1;
 	dmt->version[2] = 0;
 	dmt->init = &dm_target_mirror_init;
 	dmt->info = &dm_target_mirror_info;

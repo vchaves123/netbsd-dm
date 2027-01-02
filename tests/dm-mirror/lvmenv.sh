@@ -209,6 +209,9 @@ only_our_disks()
 	printf 'devices {\n\tfilter = [ "a|^/dev/rccd[0-%d]d$|", "r|.*|" ]\n' \
 	    $((DISKS - 1)) >"$C/etc/lvm.conf"
 	printf '\twrite_cache_state = 0\n}\n' >>"$C/etc/lvm.conf"
+	# Not watched by dmeventd unless the test sets WATCHED=1.
+	printf 'activation {\n\tmonitoring = %d\n}\n' "${WATCHED:-0}" \
+	    >>"$C/etc/lvm.conf"
 }
 
 # plug_in <n>, unplug <n>: what is between vnd <n> and lvm.
@@ -738,4 +741,40 @@ again()
 	lvm_ok vgchange -a n $VG
 	is_no_volume_left
 	lvm_ok vgchange -a y $VG
+}
+
+# What a mirror does that holds the writes when a disk of it fails.
+
+# holds <name>: it is one.  (ok)
+holds()
+{
+	like "table of $1" "$(dm_out table "$(dmname "$1")")" \
+	    "*mirror * block_on_error *"
+}
+
+# writes_stand <name>: nothing was written in the last 2 seconds.
+writes_stand()
+{
+	local before
+
+	before=$(io_count "$1" | cut -d ' ' -f 1)
+	sleep 2
+	[ "$(io_count "$1" | cut -d ' ' -f 1)" = "$before" ]
+}
+
+# health_has <name> <letter>: the driver says so of a leg or of the log.
+health_has()
+{
+	case $(dm_out status "$(dmname "$1")") in
+	*" 1 "*"$2"*) return 0 ;;
+	esac
+	return 1
+}
+
+# held <name>: a disk is found dead and the writes stop.  (ok)
+held()
+{
+	wait_for 60 "a disk of $1 to be found dead" health_has "$1" D
+	wait_for 30 "the writes to $1 to stop" writes_stand "$1"
+	ok "writes to $1 are held"
 }

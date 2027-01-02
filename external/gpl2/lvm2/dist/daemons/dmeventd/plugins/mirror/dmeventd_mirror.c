@@ -26,6 +26,9 @@
 #include <stdlib.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/types.h>
 
 #include <syslog.h> /* FIXME Replace syslog with multilog */
 /* FIXME Missing openlog? */
@@ -166,14 +169,296 @@ static int _remove_failed_devices(const char *device)
 
 	r = lvm2_run(_lvm_handle, cmd_str);
 
-	if (r == ECMD_PROCESSED) {
-		snprintf(cmd_str, CMD_SIZE, "vgreduce --removemissing %s", vg);
-		if (lvm2_run(_lvm_handle, cmd_str) != 1)
-			syslog(LOG_ERR, "Unable to remove failed PVs from VG %s", vg);
-	}
-
 	dm_pool_empty(_mem_pool);  /* FIXME: not safe with multiple threads */
 	return (r == ECMD_PROCESSED) ? 0 : -1;
+}
+
+/*
+ * What the driver says of a mirror right now.  The status of the event may be
+ * old, as another volume may have been repaired in the meantime, and it does
+ * not tell what is there after a repair.
+ */
+#define MAX_LEGS	8
+#define NAME_SIZE	256	/* of a dm device */
+
+struct mirror_state {
+	int legs;		/* 0: the volume is not a mirror (any more) */
+	char leg_dev[MAX_LEGS][32];
+	char health[MAX_LEGS + 1];
+	unsigned long long synced, regions;
+	char log_dev[32];	/* "" with a log in memory */
+	int log_failed;
+};
+
+static int _parse_state(const char *params, struct mirror_state *ms)
+{
+	char log_type[16], log_health;
+	int i, used, features, log_args;
+
+	if (sscanf(params, "%d%n", &ms->legs, &used) != 1 ||
+	    ms->legs < 1 || ms->legs > MAX_LEGS)
+		return 0;
+	params += used;
+	for (i = 0; i < ms->legs; i++) {
+		if (sscanf(params, "%31s%n", ms->leg_dev[i], &used) != 1)
+			return 0;
+		params += used;
+	}
+	if (sscanf(params, "%llu/%llu %d %8s %d %15s%n", &ms->synced,
+		   &ms->regions, &features, ms->health, &log_args, log_type,
+		   &used) != 6 || (int) strlen(ms->health) != ms->legs)
+		return 0;
+	params += used;
+	if (log_args > 1) {
+		if (sscanf(params, "%31s %c", ms->log_dev, &log_health) != 2)
+			return 0;
+		ms->log_failed = (log_health == 'D');
+	}
+
+	return 1;
+}
+
+static int _read_state(const char *device, struct mirror_state *ms)
+{
+	struct dm_task *dmt;
+	struct dm_info info;
+	void *next = NULL;
+	uint64_t start, length;
+	char *type = NULL, *params = NULL;
+	int r = 0;
+
+	memset(ms, 0, sizeof(*ms));
+	if (!(dmt = dm_task_create(DM_DEVICE_STATUS)))
+		return 0;
+	if (!dm_task_set_name(dmt, device) || !dm_task_run(dmt) ||
+	    !dm_task_get_info(dmt, &info) || !info.exists)
+		goto out;
+
+	r = 1;
+	do {
+		next = dm_get_next_target(dmt, next, &start, &length, &type,
+					  &params);
+		if (type && !strcmp(type, "mirror"))
+			r = _parse_state(params, ms);
+	} while (next);
+
+      out:
+	dm_task_destroy(dmt);
+	return r;
+}
+
+static int _failed_parts(const struct mirror_state *ms)
+{
+	return ms->log_failed + (ms->legs && strchr(ms->health, 'D'));
+}
+
+/* The name of the dm device with the number "major:minor". */
+static int _dm_name(const char *dev, char *name, size_t size)
+{
+	struct dm_task *dmt;
+	struct dm_names *names;
+	unsigned maj, min, next = 0;
+	int r = 0;
+
+	if (sscanf(dev, "%u:%u", &maj, &min) != 2 || !dm_is_dm_major(maj))
+		return 0;
+	if (!(dmt = dm_task_create(DM_DEVICE_LIST)))
+		return 0;
+	if (dm_task_run(dmt) && (names = dm_task_get_names(dmt)) &&
+	    names->dev)
+		do {
+			names = (struct dm_names *) ((char *) names + next);
+			if (minor((dev_t) names->dev) == min) {
+				r = snprintf(name, size, "%s", names->name) <
+				    (int) size;
+				break;
+			}
+			next = names->next;
+		} while (next);
+	dm_task_destroy(dmt);
+
+	return r;
+}
+
+/*
+ * Do the disks below a leg still answer?  The driver only knows that one does
+ * not once it has tried, but "lvconvert --repair" takes out every disk that it
+ * cannot read.  Every piece of the leg is read, past the cache.
+ */
+static int _leg_answers(const char *dev)
+{
+	struct dm_task *dmt;
+	void *next = NULL;
+	uint64_t start, length;
+	char *type, *params, name[NAME_SIZE], path[PATH_MAX];
+	void *buf = NULL;
+	int fd, r = 0;
+
+	if (!_dm_name(dev, name, sizeof(name)) ||
+	    snprintf(path, sizeof(path), "%s/r%s", dm_dir(), name) >=
+	    (int) sizeof(path))
+		return 0;
+	if ((fd = open(path, O_RDONLY)) < 0)
+		return 0;
+	if (posix_memalign(&buf, 4096, 4096) ||
+	    !(dmt = dm_task_create(DM_DEVICE_TABLE)))
+		goto out;
+	if (dm_task_set_name(dmt, name) && dm_task_run(dmt)) {
+		r = 1;
+		do {
+			type = NULL;
+			next = dm_get_next_target(dmt, next, &start, &length,
+						  &type, &params);
+			/* Anything else may hold the read: do not try. */
+			if (!type || (strcmp(type, "linear") &&
+				      strcmp(type, "striped")) ||
+			    pread(fd, buf, 4096, (off_t) start * 512) != 4096)
+				r = 0;
+		} while (r && next);
+	}
+	dm_task_destroy(dmt);
+
+      out:
+	free(buf);
+	close(fd);
+	return r;
+}
+
+/* "name, major:minor" of a part, for the log. */
+static void _describe(const char *dev, char *text, size_t size)
+{
+	char name[NAME_SIZE], *vg, *lv, *layer;
+
+	if (_dm_name(dev, name, sizeof(name)) &&
+	    dm_split_lvm_name(_mem_pool, name, &vg, &lv, &layer))
+		snprintf(text, size, "%s%s%s, %s", lv, *layer ? "-" : "",
+			 layer, dev);
+	else
+		snprintf(text, size, "%s", dev);
+}
+
+static void _describe_failed(const struct mirror_state *ms, char *text,
+			     size_t size)
+{
+	char part[NAME_SIZE + 40];
+	size_t len = 0;
+	int i;
+
+	text[0] = '\0';
+	for (i = 0; i < ms->legs && len < size; i++)
+		if (ms->health[i] == 'D') {
+			_describe(ms->leg_dev[i], part, sizeof(part));
+			len += snprintf(text + len, size - len, "%sleg %d (%s)",
+					len ? ", " : "", i, part);
+		}
+	if (ms->log_failed && len < size) {
+		_describe(ms->log_dev, part, sizeof(part));
+		snprintf(text + len, size - len, "%slog (%s)",
+			 len ? ", " : "", part);
+	}
+}
+
+/*
+ * Take what has failed out of this volume, unless that would remove the only
+ * complete copy, and tell the administrator what was done.
+ */
+static void _handle_failure(const char *device)
+{
+	struct mirror_state before, after;
+	char *split_vg, *split_lv, *split_layer;
+	char vg[NAME_SIZE], name[2 * NAME_SIZE], cmd_str[CMD_SIZE];
+	char failed[512], part[NAME_SIZE + 40], log_says[128];
+	char copying[80];
+	int i, alive = 0, gone;
+	const char *group_says;
+
+	if (!dm_split_lvm_name(_mem_pool, device, &split_vg, &split_lv,
+			       &split_layer)) {
+		syslog(LOG_ERR, "Unable to determine VG name from %s", device);
+		return;
+	}
+	snprintf(vg, sizeof(vg), "%s", split_vg);
+	snprintf(name, sizeof(name), "%s/%s", split_vg, split_lv);
+
+	if (!_read_state(device, &before)) {
+		syslog(LOG_ERR, "%s: cannot read the state of the mirror; "
+		       "nothing is done, writes are held", name);
+		goto out;
+	}
+	/* Repaired since the event was sent. */
+	if (!_failed_parts(&before))
+		goto out;
+	_describe_failed(&before, failed, sizeof(failed));
+
+	for (i = 0; i < before.legs; i++)
+		if (before.health[i] != 'D')
+			alive++;
+	if (!alive) {
+		syslog(LOG_ERR, "%s: failed: %s. No copy works: nothing is "
+		       "done, writes are held. When the disks are back, load "
+		       "the table again: dmsetup table %s | dmsetup reload %s "
+		       "&& dmsetup resume %s", name, failed, device, device,
+		       device);
+		goto out;
+	}
+	/* Until the first copy is done only leg 0 is complete. */
+	if (before.synced != before.regions &&
+	    (before.health[0] == 'D' || !_leg_answers(before.leg_dev[0]))) {
+		_describe(before.leg_dev[0], part, sizeof(part));
+		syslog(LOG_ERR, "%s: failed: %s. The only complete copy, leg 0 "
+		       "(%s), is lost while the first copy is not done (%llu of "
+		       "%llu regions): nothing is done, writes are held. Do NOT "
+		       "run lvconvert --repair. When the disk is back, load the "
+		       "table again: dmsetup table %s | dmsetup reload %s && "
+		       "dmsetup resume %s", name, failed, part,
+		       before.synced, before.regions, device, device, device);
+		goto out;
+	}
+
+	copying[0] = '\0';
+	if (before.synced != before.regions)
+		snprintf(copying, sizeof(copying),
+			 " (first copy not done: %llu of %llu regions)",
+			 before.synced, before.regions);
+	syslog(LOG_ERR, "%s: failed: %s%s. Repairing; writes are held "
+	       "meanwhile", name, failed, copying);
+	/* It may fail after the volume was repaired, so look at the volume. */
+	_remove_failed_devices(device);
+
+	if (!_read_state(device, &after) || _failed_parts(&after)) {
+		syslog(LOG_ERR, "%s: repair did not work, writes are still "
+		       "held. Run: lvconvert --repair %s", name, name);
+		goto out;
+	}
+
+	log_says[0] = '\0';
+	if (before.log_failed && after.legs) {
+		if (after.log_dev[0])
+			snprintf(log_says, sizeof(log_says),
+				 "; a new log was made on another disk");
+		else
+			snprintf(log_says, sizeof(log_says),
+				 "; no place found for a log, it is now kept "
+				 "in memory");
+	}
+	/* Refused while another volume uses a missing disk; that is fine. */
+	gone = CMD_SIZE > snprintf(cmd_str, CMD_SIZE,
+				   "vgreduce --removemissing %s", vg) &&
+	    lvm2_run(_lvm_handle, cmd_str) == ECMD_PROCESSED;
+	group_says = gone ? "the missing disk was taken out of the group" :
+	    "other volumes of the group still use a missing disk, they were "
+	    "not touched";
+	if (after.legs > 1)
+		syslog(LOG_WARNING, "%s: repaired, this volume only: %s taken "
+		       "out; %d copies left%s; %s", name, failed, after.legs,
+		       log_says, group_says);
+	else
+		syslog(LOG_WARNING, "%s: repaired, this volume only: %s taken "
+		       "out; 1 copy left: no longer mirrored; %s", name, failed,
+		       group_says);
+
+      out:
+	dm_pool_empty(_mem_pool);  /* FIXME: not safe with multiple threads */
 }
 
 void process_event(struct dm_task *dmt,
@@ -214,10 +499,7 @@ void process_event(struct dm_task *dmt,
 			break;
 		case ME_FAILURE:
 			syslog(LOG_ERR, "Device failure in %s\n", device);
-			if (_remove_failed_devices(device))
-				/* FIXME Why are all the error return codes unused? Get rid of them? */
-				syslog(LOG_ERR, "Failed to remove faulty devices in %s\n",
-				       device);
+			_handle_failure(device);
 			/* Should check before warning user that device is now linear
 			else
 				syslog(LOG_NOTICE, "%s is now a linear device.\n",
