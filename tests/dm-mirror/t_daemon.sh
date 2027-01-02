@@ -114,27 +114,53 @@ case_starts_by_itself()
 	    "$(ldd "$MIRRORLIB" | awk '/ldevmapper\./ { print $3 }')"
 }
 
+# The plugin of the test repairs nothing, so the writes wait until somebody
+# does.  released_by_hand [name]: lvm takes out what is dead of it, or of lv0.
+released_by_hand()
+{
+	ALSO="$ALSO|  Mirror status: .*"
+	ALSO="$ALSO|  Logical volume .* is already not mirrored\."
+	ALSO="$ALSO|  WARNING: Bad device removed from mirror volume, .*"
+	ALSO="$ALSO|  WARNING: Mirror volume, .* converted to linear due to"
+	ALSO="$ALSO device failure\."
+	lvm_ok lvconvert --repair --use-policies $VG/${1:-lv0}
+	forget_lost_disks
+}
+
 # dies <disk> <legs> <log>: one of the disks of lv0 goes away, and it is
 # written to then.
-# (ok, 4 times)
+# (ok, 5 times)
+# The dead disk leaves the group, or lvm cannot take the group down cleanly.
+given_up()
+{
+	missing_disk
+	ALSO="$ALSO|  Wrote out consistent volume group .*"
+	ALSO="$ALSO|  WARNING: .*"
+	lvm_ok vgreduce --removemissing --force $VG
+	forget_lost_disks
+}
+
 dies()
 {
 	complaints_allowed
 	watched_disks 3
 	watched lv0 2 0 1
 	lv_io lv0 64
-	pull "$1"
 	io_start lv0
+	pull "$1"
 	wait_for 30 "the event" told "$(event_of lv0 "$2" "$3")"
 	ok "an event with $2 $3"
+	held lv0
+	released_by_hand
 	io_goes_on lv0
 	io_stop lv0
 	io_right lv0
+	given_up
 }
 
 case_hears_a_dead_leg()
 {
-	plan 5
+	plan 6
 	dies 1 AD A
 }
 
@@ -146,9 +172,9 @@ case_hears_a_dead_leg()
 # of the test repairs nothing, so they wait until the table changes.
 case_hears_a_dead_log()
 {
-	plan 7
+	plan 6
 	complaints_allowed
-	watched_disks 3
+	watched_disks 4
 	watched lv0 2 0 1
 	lv_io lv0 64
 	io_start lv0 -w 600
@@ -160,20 +186,19 @@ case_hears_a_dead_log()
 	held lv0
 	wait_for 30 "the event" told "$(event_of lv0 AA D)"
 	ok "an event with AA D"
-	# By hand: the log goes to memory, as there is no other disk.
-	ALSO="$ALSO|  Mirror status: .*"
-	ALSO="$ALSO|  Logical volume lv0 is already not mirrored\."
-	lvm_ok lvconvert --repair --use-policies $VG/lv0
+	# By hand: the log moves to the spare disk.
+	released_by_hand
 	io_goes_on lv0
 	io_stop lv0
 	io_right lv0
+	given_up
 }
 
 case_only_its_volume()
 {
 	local before
 
-	plan 7
+	plan 8
 	complaints_allowed
 	watched_disks 3
 	watched lv0 2 0 1
@@ -182,21 +207,27 @@ case_only_its_volume()
 	# So that nothing is written to the log of lv1 any more.
 	pause 12
 	before=$(lines "^event\\|$(dmname lv1)\\|")
-	pull 1
 	io_start lv0
+	pull 1
 	wait_for 30 "the event" told "$(event_of lv0 AD A)"
 	ok "an event of the volume that is written"
-	io_goes_on lv0
+	held lv0
 	pause 5
 	is "events of the other one" "$(lines "^event\\|$(dmname lv1)\\|")" \
 	    "$before"
+	released_by_hand
+	io_goes_on lv0
 	io_stop lv0
 	io_right lv0
+	# So that the disk can leave the group.
+	# It fails if the dead disk had only the log of lv1, as there is no other.
+	lvm_either lvconvert --repair --use-policies $VG/lv1
+	given_up
 }
 
 case_hears_again()
 {
-	plan 6
+	plan 8
 	complaints_allowed
 	watched_disks 4
 	watched lv0 3 0 1 2
@@ -205,12 +236,21 @@ case_hears_again()
 	pull 1
 	wait_for 30 "the first event" told "$(event_of lv0 ADA A)"
 	ok "the first disk is heard of"
-	io_goes_on lv0
+	held lv0
 	pull 2
+	# Nothing more is written.  With the same table again, the writes that wait
+	# are done again, and find both dead.
+	dm_out table "$(dmname lv0)" >"$C/same.table"
+	dm reload "$(dmname lv0)" "$C/same.table"
+	dm resume "$(dmname lv0)"
 	wait_for 30 "the second event" told "$(event_of lv0 ADD A)"
 	ok "the second disk is heard of"
+	held lv0
+	released_by_hand
+	io_goes_on lv0
 	io_stop lv0
 	io_right lv0
+	given_up
 }
 
 # ends_when_asked: nothing is watched any more.  (ok, twice)

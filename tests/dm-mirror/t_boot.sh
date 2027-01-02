@@ -71,12 +71,32 @@ system_tries_to_start()
 	lvm_either vgchange --ignorelockingfailure -a y
 }
 
+# The driver holds the writes of a mirror with a dead disk, and here no daemon
+# runs: each mirror has to be repaired before it can be written.  It fails if
+# there is no disk left for a new log, with the mirror already repaired.
+repaired_by_hand()
+{
+	local lv
+
+	missing_disk
+	ALSO="$ALSO|  Mirror status: .*|  WARNING: .*|  Unable to .*"
+	ALSO="$ALSO|  Logical volume lv[0-9] is already not mirrored\."
+	for lv in lv0 lv1; do
+		lvm_either lvconvert --repair --use-policies $VG/$lv
+	done
+	# The dead disk leaves the group, or lvm cannot take the group down cleanly.
+	ALSO="$ALSO|  Wrote out consistent volume group .*"
+	lvm_ok vgreduce --removemissing $VG
+	forget_lost_disks
+}
+
 # by_hand <disk>: somebody has to help, in the way that the manual says.
 by_hand()
 {
 	before "$1"
 	system_tries_to_start
 	lvm_ok vgchange -a y --partial $VG
+	repaired_by_hand
 	all_there
 }
 

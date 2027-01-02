@@ -16,23 +16,6 @@
 . "$LIB/daemon.sh"
 
 AFTER_CHECK=daemon_env_check
-BEFORE_END=repair_killed
-
-# A case that has failed may have left writes held, and then nothing can be
-# taken down.  So let them fail.
-repair_killed()
-{
-	local name
-
-	daemon_killed
-	for name in $(limit 10 dmsetup ls |
-	    awk '/^dmtest-lv[0-9]\t/ { print $1 }'); do
-		set -- $(limit 10 dmsetup table "$name")
-		echo "0 $2 error" >"$C/error.table"
-		limit 10 dmsetup reload "$name" "$C/error.table" &&
-		    limit 10 dmsetup resume "$name"
-	done
-}
 
 # repair_disks <n> [<MiB>]: new disks, and the plugin.
 repair_disks()
@@ -298,6 +281,8 @@ case_only_that_volume()
 	pause 12
 	table=$(dm_out table "$(dmname lv1)")
 	# Once a disk is missing lvm cannot tell what was on it.
+	# With DRY, two pieces of nothing.
+	[ -z "$DRY" ] || printf "a 0 0 0 0\nb 0 0 0 0\n" >"$C/lv1.pieces"
 	[ -n "$DRY" ] || _pieces lv1 >"$C/lv1.pieces" ||
 	    fail "cannot tell where lv1 is"
 	io_start lv0

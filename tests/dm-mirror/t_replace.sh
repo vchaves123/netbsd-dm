@@ -20,6 +20,9 @@ dies()
 	io_start lv0
 	pull "$1"
 	held lv0
+	# With writes held, lvm cannot put the log elsewhere or remove it at once.
+	[ "$1" != 2 ] || ALSO="$ALSO|  WARNING: .*|  Failed to deactivate LV lv0_mlog"
+	[ "$1" != 2 ] || ALSO="$ALSO|  The log device for .* has failed\."
 	lvm_ok vgreduce --removemissing --force $VG
 	forget_lost_disks
 	io_goes_on lv0

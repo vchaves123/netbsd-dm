@@ -20,7 +20,7 @@ MIRRORLIB=$LVM2OBJ/lib/dmeventd-mirror/libdevmapper-event-lvm2mirror.so
 DAEMON=$LVM2OBJ/sbin/dmeventd/dmeventd
 
 AFTER_LVM=daemon_ends
-BEFORE_END=daemon_killed
+BEFORE_END=released
 
 # built_with <file> <expression>: the only path in it that matches.
 built_with()
@@ -103,6 +103,22 @@ daemon_killed()
 
 	pid=$(daemon_pid) && kill -9 "$pid"
 	rm -f "$PIDFILE" "$FIFO_CLIENT" "$FIFO_SERVER" "$FIFO_SERVER.lock"
+}
+
+# A case that has failed may have left writes held, and then nothing can be
+# taken down.  So let them fail.
+released()
+{
+	local name
+
+	daemon_killed
+	for name in $(limit 10 dmsetup ls |
+	    awk '/^dmtest-lv[0-9]\t/ { print $1 }'); do
+		set -- $(limit 10 dmsetup table "$name")
+		echo "0 $2 error" >"$C/error.table"
+		limit 10 dmsetup reload "$name" "$C/error.table" &&
+		    limit 10 dmsetup resume "$name"
+	done
 }
 
 env_left()

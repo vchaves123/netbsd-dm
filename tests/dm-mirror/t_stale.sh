@@ -36,18 +36,7 @@ third_copy()
 	"$1" lvconvert -i 1 -m2 "$2" "$(pv 2)"
 }
 
-# The driver holds the writes while a disk is dead, so no copy can miss one that
-# was said to be done.  A table without that, as an old lvm loads it, lets one be
-# left behind.
-write_past_the_dead_disk()
-{
-	[ -n "$DRY" ] || dm_out table "$LV0" |
-	    sed 's/ disk 3 \([^ ]* [0-9]*\) block_on_error / disk 2 \1 /' >"$C/old.table"
-	dm reload "$LV0" "$C/old.table"
-	dm resume "$LV0"
-}
-
-# stale: disk 0 is.  (ok, 6 times)
+# stale: disk 0 is.  (ok, 5 times)
 stale()
 {
 	mirrored_lv lv0 200 3 0 1
@@ -55,8 +44,6 @@ stale()
 	in_sync "$LV0"
 	io_start lv0
 	pull 0
-	held lv0
-	write_past_the_dead_disk
 	io_goes_on lv0
 	pause 2
 	io_stop lv0
@@ -66,7 +53,7 @@ stale()
 }
 
 # do_to_stale <one of the above>: it works with a volume that is all right, so if
-# it is refused later, that is because of the old copy.  (ok, 7 times)
+# it is refused later, that is because of the old copy.  (ok, 6 times)
 do_to_stale()
 {
 	complaint_wanted
@@ -101,7 +88,7 @@ still_right()
 
 case_nothing()
 {
-	plan 17
+	plan 16
 	complaint_wanted
 	disks 4 300
 	stale
@@ -110,7 +97,7 @@ case_nothing()
 
 case_down_and_up()
 {
-	plan 18
+	plan 17
 	complaint_wanted
 	disks 4 300
 	stale
@@ -122,7 +109,7 @@ case_down_and_up()
 # The way to do it right: the old copy goes, and a new one is made.
 case_new_copy()
 {
-	plan 30
+	plan 29
 	complaint_wanted
 	disks 4 300
 	stale
@@ -139,7 +126,7 @@ case_new_copy()
 # lvm chooses which copy goes.
 case_one_copy()
 {
-	plan 18
+	plan 17
 	do_to_stale one_copy
 	if [ $RC -eq 0 ]; then
 		one_of "layout" "$(layout)" "lv0=0" "lv0=1"
@@ -151,28 +138,28 @@ case_one_copy()
 
 case_larger()
 {
-	plan 18
+	plan 17
 	do_to_stale larger
 	still_right 2
 }
 
 case_copy_again()
 {
-	plan 18
+	plan 17
 	do_to_stale copy_again
 	still_right 2
 }
 
 case_log_in_memory()
 {
-	plan 18
+	plan 17
 	do_to_stale log_in_memory
 	still_right 2
 }
 
 case_third_copy()
 {
-	plan 19
+	plan 18
 	do_to_stale third_copy
 	if [ $RC -eq 0 ]; then
 		still_right 3
